@@ -4,6 +4,9 @@ import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.common.StandardUsernameCredentials;
 import com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials;
+import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
+import com.google.gson.annotations.SerializedName;
 import com.trilead.ssh2.Connection;
 import com.trilead.ssh2.Session;
 import hudson.model.TaskListener;
@@ -29,7 +32,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -305,12 +310,14 @@ public class ProxmoxLauncher extends ComputerLauncher {
             }
             stage.set("waiting for cloud-init");
             log.println("[Proxmox] Java is unavailable. Waiting for cloud-init before installing " + distribution + "...");
-            SshExecResult init = conn.exec("sudo bash -c 'cloud-init status --wait'", startupWaitSeconds);
+            SshExecResult init = conn.exec("sudo bash -c 'cloud-init status --wait >/dev/null; rc=$?; "
+                    + "if [ \"$rc\" -eq 2 ]; then cloud-init status --long --format json; fi; exit \"$rc\"'", startupWaitSeconds);
             // Older images may lack cloud-init or return a warning. The original installer continued in both cases.
             if (init.exitStatus() == null) throw new IOException("cloud-init wait returned no SSH exit status");
             if (init.exitStatus() == 0) {
                 log.println("[Proxmox] cloud-init finished.");
             } else {
+                if (init.exitStatus() == 2) logCloudInitWarnings(init.stdout(), log);
                 log.println("[Proxmox] cloud-init wait returned exit status " + init.exitStatus()
                         + ". Continuing with Java setup.");
             }
@@ -341,6 +348,33 @@ public class ProxmoxLauncher extends ComputerLauncher {
             }
         } catch (ExecutionException e) {
             throw unwrap(e, "Java setup failed while " + stage.get());
+        }
+    }
+
+    private record CloudInitStatus(@SerializedName("recoverable_errors") Map<String, List<String>> warnings,
+                                   List<String> errors) {}
+
+    private static void logCloudInitWarnings(String output, PrintStream log) {
+        var reasons = new LinkedHashSet<String>();
+        try {
+            CloudInitStatus status = new Gson().fromJson(output, CloudInitStatus.class);
+            if (status != null) {
+                if (status.warnings() != null) {
+                    status.warnings().forEach((level, messages) -> {
+                        if (messages != null) messages.stream().filter(message -> message != null && !message.isBlank())
+                                .forEach(message -> reasons.add(level + ": " + message));
+                    });
+                }
+                if (status.errors() != null) status.errors().stream().filter(message -> message != null && !message.isBlank())
+                        .forEach(message -> reasons.add("ERROR: " + message));
+            }
+        } catch (JsonParseException ignored) {
+            // A missing or incompatible status report must not prevent Java setup.
+        }
+        if (reasons.isEmpty()) {
+            log.println("[Proxmox] No cloud-init warning details available. Check cloud-init status --long in the guest.");
+        } else {
+            reasons.forEach(reason -> log.println("[Proxmox] cloud-init " + reason.replaceAll("[\\p{Cntrl}]+", " ")));
         }
     }
 

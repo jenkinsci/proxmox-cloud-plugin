@@ -156,6 +156,7 @@ class ProxmoxLauncherSshTest {
         final List<String> commands = new ArrayList<>();
         Integer checkStatus = 1;
         Integer initStatus = 0;
+        String initOutput = "";
         int blockedStep;
         final AtomicInteger closes = new AtomicInteger();
 
@@ -172,7 +173,7 @@ class ProxmoxLauncherSshTest {
                 case 2 -> initStatus;
                 default -> Integer.valueOf(0);
             };
-            return new ProxmoxLauncher.SshExecResult("", "", status);
+            return new ProxmoxLauncher.SshExecResult(commands.size() == 2 ? initOutput : "", "", status);
         }
     }
 
@@ -206,8 +207,32 @@ class ProxmoxLauncherSshTest {
 
         SetupConnection warning = new SetupConnection();
         warning.initStatus = 2;
-        assertTrue(javaSetup(warning, 5000, 1000).contains("exit status 2. Continuing"));
+        warning.initOutput = """
+                {"recoverable_errors":{"DEPRECATED":["Use users instead.","Use users instead."],"WARNING":["line\\nwrapped"]},
+                 "errors":["module error"], "unrelated":"omit this field"}
+                """;
+        String log = javaSetup(warning, 5000, 1000);
+        assertTrue(log.contains("exit status 2. Continuing"));
+        assertEquals(1, log.lines().filter(line -> line.equals("[Proxmox] cloud-init DEPRECATED: Use users instead.")).count());
+        assertTrue(log.contains("[Proxmox] cloud-init WARNING: line wrapped"));
+        assertTrue(log.contains("[Proxmox] cloud-init ERROR: module error"));
+        assertFalse(log.contains("omit this field"));
         assertEquals(3, warning.commands.size());
+    }
+
+    @Test
+    void cloudInitDiagnosticsAreBestEffort() throws Exception {
+        for (String output : List.of("", "invalid {", "{}", "{\"recoverable_errors\":{\"WARNING\":[null,\"\"],\"other\":null},\"errors\":[null,\" \"]}")) {
+            SetupConnection warning = new SetupConnection();
+            warning.initStatus = 2;
+            warning.initOutput = output;
+            String log = javaSetup(warning, 5000, 1000);
+            assertTrue(log.contains("No cloud-init warning details available"));
+            assertTrue(log.contains("Installing OpenJDK"));
+        }
+        SetupConnection unavailable = new SetupConnection();
+        unavailable.initStatus = 127;
+        assertFalse(javaSetup(unavailable, 5000, 1000).contains("warning details"));
     }
 
     @Test
