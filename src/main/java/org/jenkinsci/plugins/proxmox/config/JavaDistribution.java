@@ -12,8 +12,7 @@ public enum JavaDistribution {
      */
     public static final int RECOMMENDED_MIN_MAJOR_VERSION = 21;
 
-    private static final String PREAMBLE = "cloud-init status --wait >/dev/null 2>&1; "
-            + "apt-get clean && rm -rf /var/lib/apt/lists/* && ";
+    private static final String PREAMBLE = "apt-get clean && rm -rf /var/lib/apt/lists/* && ";
     private static final String CLEANUP =
             " && apt-get autoremove -y -qq && apt-get clean && rm -rf /var/lib/apt/lists/*";
 
@@ -42,6 +41,12 @@ public enum JavaDistribution {
      * are configured first; OpenJDK is installed from the agent distro's own repositories.
      */
     public String getInstallCommand(int majorVersion) {
+        String packages = getPackageInstallCommand(majorVersion);
+        return packages == null ? null : "cloud-init status --wait >/dev/null 2>&1; " + packages;
+    }
+
+    /** Package installation after the launcher has waited for guest initialization. */
+    public String getPackageInstallCommand(int majorVersion) {
         if (this == NONE) {
             return null;
         }

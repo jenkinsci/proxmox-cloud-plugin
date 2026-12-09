@@ -346,7 +346,7 @@ Under **Advanced → Lifecycle**:
 | Instance Cap | 0 (unlimited) | Max concurrent VMs from this template |
 | Instance Minimum | 0 (none) | Warm-pool size kept ready (must be `<= Instance Cap`) |
 | Max Total Uses | 0 (unlimited) | Recycle the agent after N builds |
-| Startup Wait (seconds) | 60 | Time to wait for VM boot, IP, and SSH |
+| Startup Wait (seconds) | 60 | Time to wait for VM boot, IP, and SSH. Linux Java setup shares the greater of 300 seconds or this value across the Java check, cloud-init wait, and package installation. |
 
 ### 6. Provision a test agent
 
