@@ -96,11 +96,30 @@
     </f:radioBlock>
 
     <f:radioBlock name="templateSelectionMode" value="TAG" inline="true"
-                  title="Clone the newest template with a tag"
+                  title="Clone the newest template matching source tags"
                   checked="${selectionMode == 'TAG'}">
-        <f:entry title="Template Tag" field="templateTag">
-            <f:textbox checkDependsOn="node templateLocation selectedTargetNodes"/>
+        <f:entry title="Source template tags" field="sourceTagText">
+            <j:choose>
+                <j:when test="${readOnlyMode}">
+                    <pre class="jenkins-readonly">${instance.sourceTagText == '' ? 'No source template tags configured.' : instance.sourceTagText}</pre>
+                </j:when>
+                <j:otherwise>
+                    <f:textbox clazz="proxmox-source-tags" spellcheck="false"/>
+                </j:otherwise>
+            </j:choose>
         </f:entry>
+        <j:if test="${!readOnlyMode || instance.templateTags.size() gt 1}">
+            <f:entry title="Tag matching" field="templateTagMatchMode">
+                <j:choose>
+                    <j:when test="${readOnlyMode}">
+                        <pre class="jenkins-readonly">${instance.templateTagMatchMode.displayName}</pre>
+                    </j:when>
+                    <j:otherwise>
+                        <f:enum>${it.displayName}</f:enum>
+                    </j:otherwise>
+                </j:choose>
+            </f:entry>
+        </j:if>
     </f:radioBlock>
 
     <f:entry title="Labels" field="labelString">
@@ -282,6 +301,7 @@
         </f:entry>
     </j:if>
 
+    <st:adjunct includes="org.jenkinsci.plugins.proxmox.ProxmoxTemplate.source-tags"/>
     <st:adjunct includes="org.jenkinsci.plugins.proxmox.ProxmoxTemplate.os-type-toggle"/>
     <st:adjunct includes="org.jenkinsci.plugins.proxmox.ProxmoxTemplate.remoteFs-sync"/>
     <st:adjunct includes="org.jenkinsci.plugins.proxmox.ProxmoxTemplate.template-location-toggle"/>

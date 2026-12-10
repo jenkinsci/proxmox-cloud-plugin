@@ -1,0 +1,9 @@
+<div>
+    <p>Enter source template tags separated by semicolons, for example <code>ubuntu;docker</code>.
+        Each tag matches exactly, ignoring case. To set tags on the cloned agent VM,
+        use <strong>Replace VM tags</strong> under Advanced → Proxmox Resources.</p>
+    <p>At each provision, Jenkins selects the matching template with the newest creation time
+        (<code>meta.ctime</code>). Missing creation times rank oldest. Ties go to the highest VM ID.
+        With local templates, each selected agent node resolves its own match. Nodes without a match are skipped.</p>
+    <p>You can save a selection with zero current matches. Provisioning requires a matching template.</p>
+</div>

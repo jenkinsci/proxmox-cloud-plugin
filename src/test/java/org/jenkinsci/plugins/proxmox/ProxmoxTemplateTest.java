@@ -30,6 +30,7 @@ import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 import java.util.List;
+import org.jenkinsci.plugins.proxmox.config.TemplateTagMatchMode;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
@@ -318,7 +319,7 @@ class ProxmoxTemplateTest {
             assertEquals(FormValidation.Kind.OK,
                     d.doCheckTemplateNameRegex("[unclosed", "pve1", "FIXED_NODE", null, "", "", false).kind);
             assertEquals(FormValidation.Kind.OK,
-                    d.doCheckTemplateTag("", "pve1", "FIXED_NODE", null, "", "", false).kind);
+                    d.doCheckSourceTags("", null, "pve1", "FIXED_NODE", null, "", "", false).kind);
             assertEquals(FormValidation.Kind.OK, d.doCheckTemplateVmId(0, "STATIC_ID", "FIXED_NODE").kind);
             assertEquals(FormValidation.Kind.OK, d.doCheckInstanceMin(-1, 0).kind);
         }
@@ -329,7 +330,7 @@ class ProxmoxTemplateTest {
             assertEquals(FormValidation.Kind.ERROR,
                     d.doCheckTemplateNameRegex("[unclosed", "pve1", "FIXED_NODE", null, "", "", false).kind);
             assertEquals(FormValidation.Kind.ERROR,
-                    d.doCheckTemplateTag("", "pve1", "FIXED_NODE", null, "", "", false).kind);
+                    d.doCheckSourceTags("", null, "pve1", "FIXED_NODE", null, "", "", false).kind);
             assertEquals(FormValidation.Kind.ERROR, d.doCheckTemplateVmId(0, "STATIC_ID", "FIXED_NODE").kind);
             assertEquals(FormValidation.Kind.ERROR, d.doCheckInstanceMin(-1, 0).kind);
         }
@@ -597,14 +598,14 @@ class ProxmoxTemplateTest {
     void doCheckTemplateTagReportsMatchCountAndWinner() {
         String cred = registerCreds();
         stubTemplateListWithCtimes();
-        FormValidation v = descriptor().doCheckTemplateTag(
-                "jenkins", "pve1", "FIXED_NODE", null, apiUrl(), cred, false);
+        FormValidation v = descriptor().doCheckSourceTags(
+                "jenkins", null, "pve1", "FIXED_NODE", null, apiUrl(), cred, false);
         assertEquals(FormValidation.Kind.OK, v.kind);
         assertTrue(v.getMessage().contains("Matches 2 templates"), v.getMessage());
         assertTrue(v.getMessage().contains("9001"), v.getMessage());
 
-        FormValidation single = descriptor().doCheckTemplateTag(
-                "prod", "pve1", "FIXED_NODE", null, apiUrl(), cred, false);
+        FormValidation single = descriptor().doCheckSourceTags(
+                "prod", null, "pve1", "FIXED_NODE", null, apiUrl(), cred, false);
         assertEquals(FormValidation.Kind.OK, single.kind);
         assertTrue(single.getMessage().contains("Matches 1 template;"), single.getMessage());
     }
@@ -614,11 +615,11 @@ class ProxmoxTemplateTest {
         String cred = registerCreds();
         stubTemplateListWithCtimes();
         assertEquals(FormValidation.Kind.WARNING,
-                descriptor().doCheckTemplateTag(
-                        "missing", "pve1", "FIXED_NODE", null, apiUrl(), cred, false).kind);
+                descriptor().doCheckSourceTags(
+                        "missing", null, "pve1", "FIXED_NODE", null, apiUrl(), cred, false).kind);
         assertEquals(FormValidation.Kind.ERROR,
-                descriptor().doCheckTemplateTag(
-                        "", "pve1", "FIXED_NODE", null, apiUrl(), cred, false).kind);
+                descriptor().doCheckSourceTags(
+                        "", null, "pve1", "FIXED_NODE", null, apiUrl(), cred, false).kind);
     }
 
     @Test
@@ -628,8 +629,8 @@ class ProxmoxTemplateTest {
                 + "{\"vmid\":9100,\"name\":\"local-1\",\"template\":1,\"tags\":\"jenkins\"}]}")));
         stubFor(get(urlEqualTo("/api2/json/nodes/pve2/qemu")).willReturn(okJson("{\"data\":[]}")));
 
-        FormValidation validation = descriptor().doCheckTemplateTag(
-                "jenkins", "", "EACH_TARGET_NODE", "pve1,pve2",
+        FormValidation validation = descriptor().doCheckSourceTags(
+                "jenkins", null, "", "EACH_TARGET_NODE", "pve1,pve2",
                 apiUrl(), cred, false);
 
         assertEquals(FormValidation.Kind.WARNING, validation.kind);
@@ -829,7 +830,8 @@ class ProxmoxTemplateTest {
         template.setTemplateLocation(TemplateLocation.EACH_TARGET_NODE);
         template.setTargetNodes(List.of("pve1", "pve2", "pve3"));
         template.setTemplateSelectionMode(TemplateSelectionMode.TAG);
-        template.setTemplateTag("jenkins-local");
+        template.setSourceTagText("jenkins-local;alternate");
+        template.setTemplateTagMatchMode(TemplateTagMatchMode.ANY);
         ProxmoxCloud cloud = cloudAtWireMock(registerCreds());
         stubFor(get(urlEqualTo("/api2/json/nodes")).willReturn(okJson("{\"data\":["
                 + "{\"node\":\"pve1\",\"status\":\"online\"},"
@@ -851,6 +853,10 @@ class ProxmoxTemplateTest {
         assertEquals(List.of(
                 new ProxmoxTemplate.ProvisioningCandidate("pve1", 9100, "pve1"),
                 new ProxmoxTemplate.ProvisioningCandidate("pve3", 9102, "pve3")), candidates);
+        template.setTemplateTagMatchMode(TemplateTagMatchMode.ALL);
+        var failure = assertThrows(org.jenkinsci.plugins.proxmox.api.ProxmoxException.class,
+                () -> template.resolveProvisioningCandidates(cloud.getClient(), hudson.model.TaskListener.NULL.getLogger()));
+        assertTrue(failure.getMessage().contains("ALL of the source tags [jenkins-local, alternate]"));
     }
 
     @Test
@@ -1251,5 +1257,73 @@ class ProxmoxTemplateTest {
         assertEquals("agent-.*",
                 ((ProxmoxCloud) j.jenkins.getCloud("test-cloud")).getTemplates().get(0).getTemplateNameRegex(),
                 "failed save must not change the stored config");
+    }
+
+    @Test
+    void sourceTagFormRoundTripsThroughSavedConfiguration() throws Exception {
+        var cloud = cloudAtWireMock(registerCreds());
+        stubTemplateListWithCtimes();
+        stubFor(get(urlEqualTo("/api2/json/nodes"))
+                .willReturn(okJson("{\"data\":[{\"node\":\"pve1\",\"status\":\"online\"}]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/storage")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/pools")).willReturn(okJson("{\"data\":[]}")));
+        var template = new ProxmoxTemplate("legacy", "pve1", 0, "linux", 1);
+        template.setTemplateSelectionMode(TemplateSelectionMode.TAG);
+        template.setTemplateTag("ubuntu");
+        cloud.setTemplates(List.of(template));
+        j.jenkins.clouds.add(cloud);
+        j.jenkins.save();
+        j.jenkins.reload();
+        var wc = j.createWebClient();
+        wc.getOptions().setThrowExceptionOnScriptError(false);
+        for (String text : List.of("Ubuntu; docker;ubuntu", "ubuntu")) {
+            var page = wc.goTo(cloud.getUrl() + "configure");
+            var chunk = page.querySelector(".repeated-chunk");
+            org.htmlunit.html.HtmlInput input = chunk.querySelector("input.proxmox-source-tags");
+            assertEquals(template.getSourceTagText(), input.getValue());
+            input.setValue(text);
+            org.htmlunit.html.HtmlSelect mode = chunk.querySelector("select[name='templateTagMatchMode']");
+            mode.setSelectedAttribute("ANY", true);
+            j.submit(page.getFormByName("config"));
+            j.jenkins.reload();
+            cloud = (ProxmoxCloud) j.jenkins.getCloud("test-cloud");
+            template = cloud.getTemplates().get(0);
+            assertEquals(text.contains(";") ? List.of("Ubuntu", "docker") : List.of("ubuntu"), template.getTemplateTags());
+            assertEquals(TemplateTagMatchMode.ANY, template.getTemplateTagMatchMode());
+        }
+        for (String invalid : List.of("", "ubuntu;;docker", ";docker", "ubuntu;")) {
+            var page = wc.goTo(cloud.getUrl() + "configure");
+            org.htmlunit.html.HtmlInput input = page.querySelector(".repeated-chunk input.proxmox-source-tags");
+            input.setValue(invalid);
+            assertThrows(org.htmlunit.FailingHttpStatusCodeException.class, () -> j.submit(page.getFormByName("config")));
+        }
+        template.setSourceTagText("Ubuntu;docker");
+        cloud.setConfigManaged(true);
+        org.jenkinsci.plugins.proxmox.config.ProxmoxCloudConfigSync.get().setAllowManualChanges(false);
+        var readOnly = wc.goTo(cloud.getUrl() + "configure");
+        assertNull(readOnly.querySelector(".repeated-chunk input.proxmox-source-tags"));
+        assertTrue(readOnly.asNormalizedText().contains("Ubuntu;docker"));
+        assertTrue(readOnly.asNormalizedText().contains("Match any tag"));
+    }
+
+    @Test
+    void malformedSourceTagPreviewIsAnError() {
+        assertEquals(FormValidation.Kind.ERROR, descriptor().doCheckSourceTags("a;;", TemplateTagMatchMode.ANY,
+                "pve1", "FIXED_NODE", null, "", "", false).kind);
+    }
+    @Test
+    void sourceTagsClearAndRejectInvalidListEntries() {
+        var t = new ProxmoxTemplate("t", "pve1", 0, "", 1);
+        for (String bad : java.util.Arrays.asList(null, " ", "a;b", "a\rb", "a\nb")) {
+            assertThrows(IllegalArgumentException.class, () -> t.setTemplateTags(java.util.Arrays.asList("ok", bad)));
+        }
+        t.setTemplateTag("one;literal");
+        assertEquals(List.of("one;literal"), t.getTemplateTags());
+        t.setTemplateTags(null);
+        assertTrue(t.getTemplateTags().isEmpty());
+        t.setSourceTagText(null);
+        assertNull(t.getTemplateTag());
+        assertEquals(FormValidation.Kind.ERROR, descriptor().doCheckSourceTags(null, null, "", "", "", "", "", false).kind);
     }
 }

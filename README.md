@@ -279,7 +279,9 @@ Three modes choose the template VM to clone:
 - **Clone the newest template whose name matches a regular expression**: a
   [Java regex](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html)
   matched against the entire template name (use `.*` for partial matches).
-- **Clone the newest template with a tag**: an exact Proxmox tag, compared case-insensitively.
+- **Clone the newest template matching source tags** accepts one tag or several separated by semicolons,
+  for example `ubuntu;docker`. With multiple tags, **Match all tags** (default) requires every tag on the
+  same template. **Match any tag** requires at least one. Each tag matches exactly, ignoring case.
 
 In **Single source template** mode, all selection modes resolve a source on Template Node.
 A cross-node clone requires both the source template disks and the clone's Target Storage to be on
@@ -673,7 +675,8 @@ agentConfigurations:
     labelString: "linux local-storage"
     numExecutors: 1
     templateSelectionMode: TAG
-    templateTag: "jenkins-local-agent"   # each target needs a local template carrying this tag
+    templateTags: [ubuntu, docker]
+    templateTagMatchMode: ALL            # ANY allows either tag
 
   windows-builder:
     cloudIds: ["primary"]
@@ -693,7 +696,7 @@ Recognised cloud keys: `name`, `apiUrl`, `credentialsId`, `ignoreSslErrors`, `in
 `orphanCleanupGracePeriodSeconds`.
 
 Recognised agent keys: `node`, `targetNodes`, `templateLocation`, `name`, `templateVmId`,
-`templateSelectionMode`, `templateNameRegex`, `templateTag`, `cloneTags`, `labelString`, `numExecutors`,
+`templateSelectionMode`, `templateNameRegex`, `templateTag`, `templateTags`, `templateTagMatchMode`, `cloneTags`, `labelString`, `numExecutors`,
 `cloneStrategy`, `osType`, `targetStorage`, `targetPool`, `cores`, `memoryMb`, `diskSizeGb`,
 `networkBridge`, `remoteFs`, `mode`, `credentialsId`, `javaDistribution`, `javaMajorVersion`,
 `javaPath`, `jvmOptions`, `idleTerminationMinutes`, `instanceCap`, `instanceMin`, `maxTotalUses`,
@@ -715,7 +718,11 @@ invalid. `EACH_TARGET_NODE` requires a non-empty `targetNodes` list and does not
 
 `templateSelectionMode` defaults to `STATIC_ID`, which requires `templateVmId`; `NAME_REGEX`
 requires `templateNameRegex` (a Java regex matched against the entire template name) and `TAG`
-requires `templateTag` (exact tag, case-insensitive). `EACH_TARGET_NODE` requires `NAME_REGEX` or
+requires at least one source tag. Use `templateTags: [ubuntu, docker]` or the existing
+`templateTag: ubuntu` for a single tag. Each defaults layer and agent entry may specify one spelling.
+A later value replaces the whole list. A null or empty list clears inherited tags.
+`templateTagMatchMode: ANY` accepts any listed tag. The mode inherits independently and defaults
+to `ALL`. An explicit null resets the mode to `ALL`. `EACH_TARGET_NODE` requires `NAME_REGEX` or
 `TAG`; see [Template selection](#template-selection).
 
 For templates with `osType: WINDOWS`, `remoteFs` is required and `javaDistribution` must be `NONE`
