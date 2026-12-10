@@ -248,6 +248,11 @@ public class ProxmoxConfigLoader {
             template.setCloneStrategy(parseEnum(CloneStrategy.class,
                     getStr(configMap, "cloneStrategy", null), "cloneStrategy"));
         }
+        Object cloneTags = configMap.get("cloneTags");
+        if (cloneTags != null && !(cloneTags instanceof String)) {
+            throw new IllegalArgumentException("Template '" + name + "': cloneTags must be a string or null");
+        }
+        template.setCloneTags((String) cloneTags);
         if (configMap.containsKey("targetStorage")) {
             template.setTargetStorage(getStr(configMap, "targetStorage", null));
         }

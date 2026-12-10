@@ -39,6 +39,36 @@ class ProxmoxConfigLoaderTest {
         return yaml.load(is);
     }
 
+    @Test
+    void cloneTagsInheritReplaceClearAndReset() {
+        Map<String, Object> yaml = new Yaml().load("""
+                cloudConfigurations:
+                  c: {name: c}
+                agentDefaults: {cloneTags: global, templateVmId: 9000}
+                agentDefaults-pve1: {cloneTags: local}
+                agentConfigurations:
+                  a: {cloudIds: [c], name: a, node: pve2}
+                  b: {cloudIds: [c], name: b, node: pve1}
+                  c: {cloudIds: [c], name: c, node: pve1, cloneTags: 'ci ; _new'}
+                  d: {cloudIds: [c], name: d, node: pve1, cloneTags: ' '}
+                  e: {cloudIds: [c], name: e, node: pve1, cloneTags: null}
+                  f: {cloudIds: [c], name: f, node: pve1, templateLocation: EACH_TARGET_NODE,
+                      targetNodes: [pve1], templateSelectionMode: TAG, templateTag: base}
+                """);
+        var clouds = loader.convertYamlToObjects(loader.createConfigFromYaml(yaml, new ArrayList<>()));
+        assertEquals(java.util.Arrays.asList("global", "local", "ci;_new", "", null, "global"),
+                clouds.get(0).getTemplates().stream().map(ProxmoxTemplate::getCloneTags).toList());
+    }
+
+    @Test
+    void rejectsInvalidCloneTags() {
+        for (Object value : List.of("a;;b", "-bad", "bad tag", "a;", Map.of("add", "ci"), List.of("ci"), 3, true)) {
+            var error = assertThrows(IllegalArgumentException.class, () -> loader.createProxmoxTemplate(
+                    Map.of("name", "agent", "node", "pve1", "templateVmId", 9000, "cloneTags", value)));
+            assertTrue(error.getMessage().contains("cloneTags"));
+        }
+    }
+
     // ---- createConfigFromYaml tests ----
 
     @Test

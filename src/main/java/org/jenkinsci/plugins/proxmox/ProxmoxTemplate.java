@@ -59,6 +59,8 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
 
     private static final Logger LOGGER = Logger.getLogger(ProxmoxTemplate.class.getName());
 
+    private static final Pattern VM_TAG = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.+-]*");
+
     private final String name;
     private final String node;
     private final int templateVmId;
@@ -70,6 +72,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
     private List<String> targetNodes;
     private String templateNameRegex;
     private String templateTag;
+    private String cloneTags;
     private OsType osType = OsType.LINUX;
     private CloneStrategy cloneStrategy = CloneStrategy.FULL;
     private String targetStorage;
@@ -152,7 +155,15 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
         VmConfig vmConfig = buildVmConfig(sshPublicKey);
         if (vmConfig != null) {
             log.println("[Proxmox] Configuring VM " + newVmId);
-            client.configureVm(targetNode, newVmId, vmConfig);
+            try {
+                client.configureVm(targetNode, newVmId, vmConfig);
+            } catch (ProxmoxException e) {
+                if (vmConfig.cloneTags() == null) {
+                    throw e;
+                }
+                throw new ProxmoxException("Configuring VM " + newVmId + " on " + targetNode
+                        + " with cloneTags failed: " + e.getMessage(), e);
+            }
         }
 
         if (networkBridge != null && !networkBridge.isBlank()) {
@@ -332,7 +343,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
     // Package-private for unit testing.
     VmConfig buildVmConfig(String sshPublicKey) {
         boolean isLinux = getOsType() == OsType.LINUX;
-        boolean hasConfig = (cores > 0) || (memory > 0)
+        boolean hasConfig = cloneTags != null || (cores > 0) || (memory > 0)
                 || (isLinux && (ciUser != null || sshPublicKey != null
                         || ipConfig != null || nameserver != null || searchDomain != null));
 
@@ -347,7 +358,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
                 isLinux ? sshPublicKey : null,
                 isLinux ? ipConfig : null,
                 isLinux ? nameserver : null,
-                isLinux ? searchDomain : null);
+                isLinux ? searchDomain : null, cloneTags);
     }
 
     // Package-private for unit testing.
@@ -492,6 +503,25 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
         }
         this.templateNameRegex = v;
     }
+    public String getCloneTags() { return cloneTags; }
+
+    @DataBoundSetter
+    public void setCloneTags(String value) {
+        if (value == null || value.isBlank()) {
+            cloneTags = value == null ? null : "";
+            return;
+        }
+        String[] tags = value.split(";", -1);
+        for (int i = 0; i < tags.length; i++) {
+            tags[i] = tags[i].strip();
+            if (!VM_TAG.matcher(tags[i]).matches()) {
+                throw new IllegalArgumentException("Template '" + name
+                        + "': invalid cloneTags entry '" + tags[i] + "'. Separate tags with semicolons.");
+            }
+        }
+        cloneTags = String.join(";", tags);
+    }
+
     @DataBoundSetter public void setTemplateTag(String v) {
         this.templateTag = (v == null || v.isBlank()) ? null : v.trim();
     }

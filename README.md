@@ -315,6 +315,7 @@ Under **Advanced → Proxmox Resources**:
 | Memory MB | `0` | 0 = inherit from template |
 | Disk Size GB | `10` | Resize scsi0 after clone. 0 = keep template size |
 | Network Bridge | *(blank)* | Bridge for the clone's network interface (e.g. `vmbr0`). Blank = inherit from template |
+| Replace VM tags | Unchecked | Enable to replace inherited tags before startup. Separate tags with semicolons, for example `jenkins-agent;ci`. An empty value clears all tags. |
 
 Under **Advanced → Agent Settings**:
 
@@ -692,11 +693,21 @@ Recognised cloud keys: `name`, `apiUrl`, `credentialsId`, `ignoreSslErrors`, `in
 `orphanCleanupGracePeriodSeconds`.
 
 Recognised agent keys: `node`, `targetNodes`, `templateLocation`, `name`, `templateVmId`,
-`templateSelectionMode`, `templateNameRegex`, `templateTag`, `labelString`, `numExecutors`,
+`templateSelectionMode`, `templateNameRegex`, `templateTag`, `cloneTags`, `labelString`, `numExecutors`,
 `cloneStrategy`, `osType`, `targetStorage`, `targetPool`, `cores`, `memoryMb`, `diskSizeGb`,
 `networkBridge`, `remoteFs`, `mode`, `credentialsId`, `javaDistribution`, `javaMajorVersion`,
 `javaPath`, `jvmOptions`, `idleTerminationMinutes`, `instanceCap`, `instanceMin`, `maxTotalUses`,
 `namePrefix`, `startupWaitSeconds`, `ciUser`, `ipConfig`, `nameserver`, `searchDomain`.
+
+Enable **Replace VM tags** to replace the source tags on new agent VMs before startup.
+Separate tags with semicolons, for example `jenkins-agent;ci;linux`. An enabled, empty
+field clears all tags. In YAML, `cloneTags: "jenkins-agent;ci"` sets the entire list
+and `cloneTags: ""` clears it. Omission uses the applicable defaults. An explicit
+`cloneTags: null` cancels a default and preserves the source tags, as does an unchecked
+box. Proxmox checks `VM.Config.Options` and its datacenter policy for tags added or
+removed. Changing a registered tag requires `Sys.Modify` on `/`. A rejected update
+fails provisioning before startup. A stopped clone can
+carry inherited tags between cloning and the update.
 
 `templateLocation` defaults to `FIXED_NODE`. If `targetNodes` is omitted in that mode, it defaults
 to the Template Node in `node` for compatibility with existing files. An explicit empty list is

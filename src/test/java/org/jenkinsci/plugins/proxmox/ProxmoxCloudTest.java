@@ -26,6 +26,8 @@ import org.jenkinsci.plugins.proxmox.config.JavaDistribution;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxCloudConfigSync;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxTokenCredentialsImpl;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxException;
+import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
+import org.jenkinsci.plugins.proxmox.api.model.VmConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -772,6 +774,52 @@ class ProxmoxCloudTest {
         assertTrue(CloudStatistics.get().getActivities().stream()
                         .anyMatch(a -> "jenkins-agent-301".equals(a.getName())),
                 "no cloud-stats activity carrying the agent name");
+    }
+
+    @Test
+    void tagUpdateFailureReleasesReservationBeforeCleanup() {
+        // Run reconciliation at the config call boundary on this same cloud instance.
+        class ReconciledCloud extends ProxmoxCloud {
+            ReconciledCloud() { super("test-cloud"); }
+
+            private final ProxmoxClient client = new ProxmoxClient("http://localhost:" + wireMock.getPort(),
+                    "test@pve!token", Secret.fromString("secret"), false) {
+                @Override public String configureVm(String node, int vmId, VmConfig config) {
+                    assertTrue(isVmIdReserved(vmId));
+                    new ProxmoxOrphanCleanup().cleanupCloud(ReconciledCloud.this, j.jenkins);
+                    verify(0, deleteRequestedFor(anyUrl()));
+                    return super.configureVm(node, vmId, config);
+                }
+            };
+
+            @Override public ProxmoxClient getClient() { return client; }
+        }
+        ProxmoxCloud cloud = new ReconciledCloud();
+        ProxmoxTemplate template = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
+        template.setCloneTags("");
+        cloud.setTemplates(List.of(template));
+        stubProvisionSequence(300);
+        stubFor(put(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config"))
+                .withRequestBody(equalTo("delete=tags"))
+                .willReturn(aResponse().withStatus(403).withBody("registered tag denied")));
+
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu"))
+                .willReturn(okJson("{\"data\":[{\"vmid\":300,\"status\":\"stopped\"}]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config"))
+                .willReturn(okJson("{\"data\":{\"description\":\"jenkins-managed;cloud:test-cloud;template:t\","
+                        + "\"tags\":\"source-only\"}}")));
+        stubFor(post(urlEqualTo("/api2/json/nodes/pve1/qemu/300/status/stop"))
+                .willReturn(okJson("{\"data\":\"UPID:stop\"}")));
+        stubFor(delete(urlPathEqualTo("/api2/json/nodes/pve1/qemu/300"))
+                .willReturn(okJson("{\"data\":\"UPID:destroy\"}")));
+        Exception failure = assertThrows(Exception.class, () -> cloud.doProvision("t"));
+        assertTrue(failure.getMessage().contains("VM 300 on pve1"));
+        assertTrue(failure.getMessage().contains("registered tag denied"));
+        assertFalse(cloud.isVmIdReserved(300));
+        assertNull(j.jenkins.getNode("jenkins-agent-300"));
+        verify(0, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/status/start")));
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+        verify(1, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/300")));
     }
 
     @Test
