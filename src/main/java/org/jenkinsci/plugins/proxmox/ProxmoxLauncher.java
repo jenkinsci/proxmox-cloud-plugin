@@ -44,6 +44,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 public class ProxmoxLauncher extends ComputerLauncher {
 
@@ -75,12 +76,17 @@ public class ProxmoxLauncher extends ComputerLauncher {
 
     /**
      * Nonce echoed by the {@link WindowsLoginShell#AUTO} shell probe. The probe runs
-     * {@code echo probe && echo <token>}; if the agent's shell accepts {@code &&} the token appears
+     * {@code echo probe && echo <token>:%ComSpec%}; if the shell accepts {@code &&} the token appears
      * on stdout. Kept to {@code [A-Za-z0-9_]} so no shell treats a character as special, and a
      * package-private constant so tests can build deterministic probe output. See
      * {@link #detectWindowsShell}.
      */
     static final String SHELL_PROBE_TOKEN = "PROXMOX_SHELL_PROBE_OK_9F3A2C";
+
+    private static final String SHELL_PROBE_PREFIX = SHELL_PROBE_TOKEN + ":";
+    private static final Pattern CMD_PROBE_OUTPUT =
+            Pattern.compile("(?i)" + SHELL_PROBE_PREFIX + "[a-z]:[\\\\/].*[\\\\/]cmd\\.exe");
+    private static final Pattern DRIVE_ROOT = Pattern.compile("^[A-Za-z]:[/\\\\]");
 
     private final String sshCredentialsId;
     private final String javaPath;
@@ -89,11 +95,9 @@ public class ProxmoxLauncher extends ComputerLauncher {
     private final String staticIp;
     private final JavaDistribution javaDistribution;
     private final int javaMajorVersion;
-    // The agent's login shell, used to wrap SSHLauncher's "&&" start command for Windows PowerShell
-    // (via setPrefix/SuffixStartSlaveCmd). null for Linux (never wrapped). AUTO (the usual value) is
-    // resolved to CMD or POWERSHELL at launch by probing the agent; see resolveLoginShell.
+    // The configured login shell. Null for Linux; AUTO probes the guest each launch.
     private final WindowsLoginShell windowsLoginShell;
-    // The shell AUTO resolved to at launch; transient behaviour, not persisted config.
+    // The shell-specific handling AUTO selected, or null to use the upstream command as-is.
     private transient WindowsLoginShell resolvedLoginShell;
 
     private transient SSHLauncher delegate;
@@ -142,7 +146,7 @@ public class ProxmoxLauncher extends ComputerLauncher {
             resolveLoginShell(host, log);
 
             delegate = createDelegate(host);
-            configureDelegate(delegate);
+            configureDelegate(delegate, agent.getRemoteFS());
             delegate.launch(computer, listener);
         } catch (IOException | InterruptedException | RuntimeException e) {
             if (e instanceof MissingCloudException) {
@@ -203,7 +207,7 @@ public class ProxmoxLauncher extends ComputerLauncher {
      * default {@code java} path is left unset so SSHLauncher keeps its own java auto-detection rather
      * than being pinned to {@code java} on the PATH. Package-private for unit testing.
      */
-    void configureDelegate(SSHLauncher launcher) {
+    void configureDelegate(SSHLauncher launcher, String remoteFs) {
         if (jvmOptions != null && !jvmOptions.isBlank()) {
             launcher.setJvmOptions(jvmOptions);
         }
@@ -213,24 +217,23 @@ public class ProxmoxLauncher extends ComputerLauncher {
         }
         // Windows PowerShell 5.x cannot parse the "&&" SSHLauncher builds into its start command;
         // wrapping it as cmd /c '<command>' (prefix + suffix) routes it through cmd for that shell.
-        // Prefer the shell resolved at launch (AUTO -> CMD/POWERSHELL); fall back to the constructor
-        // value so direct-call unit tests (no launch()) still see an explicit shell's wrapper.
         WindowsLoginShell effective = effectiveLoginShell();
-        if (effective != null) {
-            if (!effective.getStartCommandPrefix().isBlank()) {
-                launcher.setPrefixStartSlaveCmd(effective.getStartCommandPrefix());
-            }
-            if (!effective.getStartCommandSuffix().isBlank()) {
-                launcher.setSuffixStartSlaveCmd(effective.getStartCommandSuffix());
-            }
+        if (effective == WindowsLoginShell.POWERSHELL) {
+            launcher.setPrefixStartSlaveCmd(effective.getStartCommandPrefix());
+            launcher.setSuffixStartSlaveCmd(effective.getStartCommandSuffix());
+        } else if (effective == WindowsLoginShell.CMD && remoteFs != null && DRIVE_ROOT.matcher(remoteFs).find()) {
+            // The upstream cd enters the configured directory but cannot switch the active drive.
+            launcher.setPrefixStartSlaveCmd("cd /d " + remoteFs.substring(0, 2) + "\\ && ");
+            // SSHLauncher suppresses its unquoted defaults when the suffix supplies these options.
+            launcher.setSuffixStartSlaveCmd(" -workDir . -jar-cache remoting/jarCache");
         }
     }
 
     /**
      * Construct the SSH Build Agents delegate appropriate for the resolved login shell. Windows
      * PowerShell 5.x needs a PowerShell-compatible environment-report command in addition to the
-     * existing {@code cmd /c} start-command wrapper. All other shells retain the upstream delegate
-     * unchanged. Package-private for unit testing.
+     * existing {@code cmd /c} start-command wrapper. All other shells use the upstream launcher
+     * type. Package-private for unit testing.
      */
     SSHLauncher createDelegate(String host) {
         if (effectiveLoginShell() == WindowsLoginShell.POWERSHELL) {
@@ -240,7 +243,7 @@ public class ProxmoxLauncher extends ComputerLauncher {
     }
 
     private WindowsLoginShell effectiveLoginShell() {
-        return resolvedLoginShell != null ? resolvedLoginShell : windowsLoginShell;
+        return windowsLoginShell == WindowsLoginShell.AUTO ? resolvedLoginShell : windowsLoginShell;
     }
 
     @Override
@@ -382,31 +385,17 @@ public class ProxmoxLauncher extends ComputerLauncher {
         }
     }
 
-    /**
-     * Decide the effective login shell for this agent and store it in {@link #resolvedLoginShell}
-     * for {@link #configureDelegate}. Linux (a null shell) stays null (never wrapped); an explicit
-     * shell is used as chosen; {@link WindowsLoginShell#AUTO} probes the running agent via
-     * {@link #detectWindowsShell}. Package-private for unit testing.
-     */
+    /** Probe the running agent on Auto Detect. Explicit shell choices skip detection. */
     void resolveLoginShell(String host, PrintStream log) throws InterruptedException {
-        if (windowsLoginShell == null || windowsLoginShell != WindowsLoginShell.AUTO) {
-            resolvedLoginShell = windowsLoginShell;
-            return;
+        if (windowsLoginShell == WindowsLoginShell.AUTO) {
+            resolvedLoginShell = detectWindowsShell(host, log);
         }
-        resolvedLoginShell = detectWindowsShell(host, log);
     }
 
     /**
-     * Probe the agent's login shell and return the {@link WindowsLoginShell} whose wrapper makes
-     * SSHLauncher's {@code cd "..." && java ...} start command run there. Runs
-     * {@code echo probe && echo <token>} and checks STDOUT ONLY for the token: a shell that accepts
-     * {@code &&} (cmd.exe or PowerShell 7) echoes it, so no wrapper is needed ({@code CMD}); Windows
-     * PowerShell 5.x fails to parse the line, so the token never reaches stdout (the parse error,
-     * which echoes the source line and thus the token, goes to stderr), so the command is wrapped via
-     * cmd ({@code POWERSHELL}). Reading stdout only is what keeps the stderr source-echo from
-     * false-positiving. Never fails the launch: on missing credentials or any {@link IOException} it
-     * logs a warning and assumes {@code CMD} (no wrapper), leaving the manual Login Shell override as
-     * the escape hatch. Package-private for unit testing.
+     * Identify cmd.exe by its expansion of %ComSpec%. PowerShell 7 prints the literal text.
+     * PowerShell 5.x rejects && and can echo the probe on stderr, so inspect only stdout.
+     * Returns null to use the upstream command as-is, including when the connection fails.
      */
     WindowsLoginShell detectWindowsShell(String host, PrintStream log) throws InterruptedException {
         log.println("[Proxmox] Auto-detecting agent login shell...");
@@ -415,29 +404,33 @@ public class ProxmoxLauncher extends ComputerLauncher {
                         StandardUsernameCredentials.class, Jenkins.get(), null, Collections.emptyList()),
                 CredentialsMatchers.withId(sshCredentialsId));
         if (creds == null) {
-            log.println("[Proxmox] SSH credentials not found for shell detection; assuming Command Prompt");
-            return WindowsLoginShell.CMD;
+            log.println("[Proxmox] SSH credentials not found for shell detection; using the default SSH start command");
+            return null;
         }
 
         long timeoutMs = attemptTimeoutMs();
         ExecutorService exec = newSshExecutor(host);
         try (SshConnection conn = connectAndAuth(host, creds, exec, timeoutMs)) {
-            SshExecResult result = runBounded(conn, "echo probe && echo " + SHELL_PROBE_TOKEN,
+            SshExecResult result = runBounded(conn, "echo probe && echo " + SHELL_PROBE_PREFIX + "%ComSpec%",
                     exec, timeoutMs, "Shell detection");
-            boolean acceptsAndAnd = result.stdout() != null && result.stdout().contains(SHELL_PROBE_TOKEN);
-            if (acceptsAndAnd) {
-                log.println("[Proxmox] Login shell accepts '&&' (Command Prompt or PowerShell 7);"
-                        + " no command wrapping");
+            String probeOutput = result.stdout() == null ? "" : result.stdout().lines()
+                    .map(String::strip).filter(line -> line.startsWith(SHELL_PROBE_PREFIX)).findFirst().orElse("");
+            if (CMD_PROBE_OUTPUT.matcher(probeOutput).matches()) {
+                log.println("[Proxmox] Login shell detected as Command Prompt (cmd.exe)");
                 return WindowsLoginShell.CMD;
+            }
+            if (!probeOutput.isEmpty()) {
+                log.println("[Proxmox] Login shell accepts '&&'; no command wrapping");
+                return null;
             }
             log.println("[Proxmox] Login shell rejects '&&' (Windows PowerShell 5.x);"
                     + " wrapping start command via cmd");
             return WindowsLoginShell.POWERSHELL;
         } catch (IOException e) {
-            log.println("[Proxmox] Shell detection failed (" + e.getMessage() + "); assuming Command"
-                    + " Prompt. Set Login Shell manually if the agent fails to start.");
+            log.println("[Proxmox] Shell detection failed (" + e.getMessage() + "); using the default SSH start"
+                    + " command. Set Login Shell manually if the agent fails to start.");
             LOGGER.log(Level.FINE, "Shell detection failed on " + host, e);
-            return WindowsLoginShell.CMD;
+            return null;
         } finally {
             exec.shutdownNow();
         }

@@ -1,14 +1,14 @@
 <div>
-    How the agent-start command is quoted for the login shell OpenSSH uses on the Windows agent (its
+    How the agent-start command is prepared for the login shell OpenSSH uses on the Windows agent (its
     <code>DefaultShell</code> registry value). Jenkins starts the agent with a
     <code>cd "&lt;dir&gt;" &amp;&amp; java ...</code> command; <code>&amp;&amp;</code> is valid in
     Command Prompt and PowerShell 7 but not in Windows PowerShell 5.x.
     <ul>
-        <li><b>Auto-detect (recommended)</b>: probes the agent's shell once at launch and wraps the
-            command only if the shell rejects <code>&amp;&amp;</code>. Leave this selected; the
-            options below are manual overrides.</li>
+        <li><b>Auto-detect (recommended)</b>: probes the agent's shell at launch and applies the
+            Command Prompt drive switch or the Windows PowerShell 5.x wrapper as needed.</li>
         <li><b>Command Prompt (cmd.exe)</b>: the OpenSSH default when no <code>DefaultShell</code> is
-            set. Runs the command as-is (no wrapping).</li>
+            set. For an absolute drive-letter Remote FS Root, switches to its drive before entering
+            the directory.</li>
         <li><b>PowerShell</b>: wraps the command as <code>cmd /c '&lt;command&gt;'</code> so it is
             handed to <code>cmd.exe</code> as a literal string. Needed for Windows PowerShell 5.x
             (which rejects <code>&amp;&amp;</code>) and also works for PowerShell 7.</li>
