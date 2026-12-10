@@ -10,6 +10,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.util.List;
+import org.jenkinsci.plugins.proxmox.config.TemplateTagMatchMode;
 import java.util.regex.PatternSyntaxException;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
@@ -72,7 +74,7 @@ class TemplateResolverTest {
         stubCtime(9001, 2000);
 
         VirtualMachine winner = TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", null);
+                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", List.of(), TemplateTagMatchMode.ALL);
         assertEquals(9001, winner.vmid());
     }
 
@@ -85,7 +87,7 @@ class TemplateResolverTest {
         stubNoCtime(9005); // missing ctime sorts oldest despite the higher vmid
 
         VirtualMachine winner = TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", null);
+                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", List.of(), TemplateTagMatchMode.ALL);
         assertEquals(9000, winner.vmid());
     }
 
@@ -98,7 +100,7 @@ class TemplateResolverTest {
         stubNoCtime(9005);
 
         VirtualMachine winner = TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", null);
+                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", List.of(), TemplateTagMatchMode.ALL);
         assertEquals(9005, winner.vmid());
     }
 
@@ -111,7 +113,7 @@ class TemplateResolverTest {
         stubCtime(9001, 1000);
 
         VirtualMachine winner = TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", null);
+                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", List.of(), TemplateTagMatchMode.ALL);
         assertEquals(9001, winner.vmid());
     }
 
@@ -125,7 +127,7 @@ class TemplateResolverTest {
                 .willReturn(aResponse().withStatus(500).withBody("boom")));
 
         VirtualMachine winner = TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", null);
+                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", List.of(), TemplateTagMatchMode.ALL);
         assertEquals(9000, winner.vmid());
     }
 
@@ -134,7 +136,7 @@ class TemplateResolverTest {
         stubTemplateList(templateJson(9000, "other", null));
 
         ProxmoxException e = assertThrows(ProxmoxException.class, () -> TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", null));
+                client, "pve1", TemplateSelectionMode.NAME_REGEX, "agent-.*", List.of(), TemplateTagMatchMode.ALL));
         assertTrue(e.getMessage().contains("pve1"), e.getMessage());
         assertTrue(e.getMessage().contains("agent-.*"), e.getMessage());
         assertTrue(e.getMessage().contains("searched 1 templates"), e.getMessage());
@@ -145,8 +147,8 @@ class TemplateResolverTest {
         stubTemplateList(templateJson(9000, "agent-a", "prod"));
 
         ProxmoxException e = assertThrows(ProxmoxException.class, () -> TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.TAG, null, "jenkins"));
-        assertTrue(e.getMessage().contains("tag 'jenkins'"), e.getMessage());
+                client, "pve1", TemplateSelectionMode.TAG, null, List.of("jenkins"), TemplateTagMatchMode.ALL));
+        assertTrue(e.getMessage().contains("ALL of the source tags [jenkins]"), e.getMessage());
         assertTrue(e.getMessage().contains("pve1"), e.getMessage());
     }
 
@@ -160,7 +162,7 @@ class TemplateResolverTest {
         stubCtime(9001, 2000);
 
         VirtualMachine winner = TemplateResolver.resolve(
-                client, "pve1", TemplateSelectionMode.TAG, null, "jenkins");
+                client, "pve1", TemplateSelectionMode.TAG, null, List.of("jenkins"), TemplateTagMatchMode.ALL);
         assertEquals(9001, winner.vmid());
     }
 
@@ -183,5 +185,23 @@ class TemplateResolverTest {
 
     private static VirtualMachine vm(String name) {
         return new VirtualMachine(100, name, "stopped", "pve1", 0, 1, null);
+    }
+
+    @Test
+    void allAndAnyFilterBeforeRanking() {
+        stubTemplateList(templateJson(9010, "both", "docker;Ubuntu"),
+                templateJson(9011, "ubuntu", "ubuntu"), templateJson(9012, "docker", "DOCKER"),
+                templateJson(9013, "partial", "ubuntu-lts;dockerized"));
+        var tags = List.of(" ubuntu ", "Docker");
+        stubCtime(9010, 1000);
+        stubCtime(9011, 3000);
+        stubCtime(9012, 2000);
+        assertEquals(9010, TemplateResolver.resolve(client, "pve1", TemplateSelectionMode.TAG, null,
+                tags, TemplateTagMatchMode.ALL).vmid());
+        assertEquals(9011, TemplateResolver.resolve(client, "pve1", TemplateSelectionMode.TAG, null,
+                tags, TemplateTagMatchMode.ANY).vmid());
+        wireMock.verify(0, com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor(
+                urlEqualTo("/api2/json/nodes/pve1/qemu/9013/config")));
+        assertThrows(ProxmoxException.class, () -> TemplateResolver.tagMatcher(List.of(), TemplateTagMatchMode.ALL));
     }
 }

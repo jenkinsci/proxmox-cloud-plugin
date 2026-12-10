@@ -4,10 +4,12 @@ import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxException;
 import org.jenkinsci.plugins.proxmox.api.model.VirtualMachine;
 import org.jenkinsci.plugins.proxmox.config.TemplateSelectionMode;
+import org.jenkinsci.plugins.proxmox.config.TemplateTagMatchMode;
 
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -37,21 +39,28 @@ final class TemplateResolver {
         return vm -> vm.name() != null && pattern.matcher(vm.name()).matches();
     }
 
-    static Predicate<VirtualMachine> tagMatcher(String tag) {
-        return vm -> vm.hasTag(tag);
+    static Predicate<VirtualMachine> tagMatcher(List<String> tags, TemplateTagMatchMode mode) {
+        if (tags.isEmpty()) throw new ProxmoxException("Enter at least one source template tag.");
+        List<String> requested = tags.stream().map(tag -> tag.trim().toLowerCase(Locale.ROOT)).toList();
+        return vm -> {
+            List<String> available = vm.tagList();
+            return mode == TemplateTagMatchMode.ANY
+                    ? requested.stream().anyMatch(available::contains)
+                    : available.containsAll(requested);
+        };
     }
 
     static VirtualMachine resolve(ProxmoxClient client, String node, TemplateSelectionMode selectionMode,
-                                  String nameRegex, String tag) {
+                                  String nameRegex, List<String> tags, TemplateTagMatchMode matchMode) {
         List<VirtualMachine> templates = client.getTemplates(node);
         Predicate<VirtualMachine> matcher = selectionMode == TemplateSelectionMode.NAME_REGEX
                 ? nameRegexMatcher(nameRegex)
-                : tagMatcher(tag);
+                : tagMatcher(tags, matchMode);
         List<VirtualMachine> matches = templates.stream().filter(matcher).toList();
         if (matches.isEmpty()) {
             String criterion = selectionMode == TemplateSelectionMode.NAME_REGEX
                     ? "a name matching '" + nameRegex + "'"
-                    : "tag '" + tag + "'";
+                    : matchMode + " of the source tags " + tags;
             throw new ProxmoxException("No template on node '" + node + "' has " + criterion
                     + " (searched " + templates.size() + " templates)");
         }

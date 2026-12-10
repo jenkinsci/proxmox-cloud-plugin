@@ -34,6 +34,7 @@ import org.jenkinsci.plugins.proxmox.config.WindowsLoginShell;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxTokenCredentials;
 import org.jenkinsci.plugins.proxmox.config.TemplateSelectionMode;
 import org.jenkinsci.plugins.proxmox.config.TemplateLocation;
+import org.jenkinsci.plugins.proxmox.config.TemplateTagMatchMode;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
@@ -44,8 +45,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -72,6 +75,9 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
     private List<String> targetNodes;
     private String templateNameRegex;
     private String templateTag;
+    private List<String> templateTags;
+    private TemplateTagMatchMode templateTagMatchMode;
+    private transient String sourceTagInputError;
     private String cloneTags;
     private OsType osType = OsType.LINUX;
     private CloneStrategy cloneStrategy = CloneStrategy.FULL;
@@ -231,7 +237,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
         }
         Predicate<VirtualMachine> matcher = selectionMode == TemplateSelectionMode.NAME_REGEX
                 ? TemplateResolver.nameRegexMatcher(templateNameRegex)
-                : TemplateResolver.tagMatcher(templateTag);
+                : TemplateResolver.tagMatcher(getTemplateTags(), getTemplateTagMatchMode());
         List<ProvisioningCandidate> candidates = new ArrayList<>();
         for (String target : targets) {
             List<VirtualMachine> templates = client.getTemplates(target);
@@ -278,7 +284,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
     private String selectionDescription() {
         return getTemplateSelectionMode() == TemplateSelectionMode.NAME_REGEX
                 ? "name regex '" + templateNameRegex + "'"
-                : "tag '" + templateTag + "'";
+                : getTemplateTagMatchMode() + " of the source tags " + getTemplateTags();
     }
 
     /**
@@ -297,7 +303,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
             return templateVmId;
         }
         VirtualMachine winner = TemplateResolver.resolve(
-                client, sourceNode, selectionMode, templateNameRegex, templateTag);
+                client, sourceNode, selectionMode, templateNameRegex, getTemplateTags(), getTemplateTagMatchMode());
         log.println("[Proxmox] Template selection (" + selectionMode + ") on " + sourceNode
                 + " resolved to VM " + winner.vmid()
                 + (winner.name() != null ? " (" + winner.name() + ")" : ""));
@@ -522,7 +528,62 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
         cloneTags = String.join(";", tags);
     }
 
+    public List<String> getTemplateTags() {
+        if (templateTags != null) return List.copyOf(templateTags);
+        return templateTag == null ? List.of() : List.of(templateTag);
+    }
+
+    public String getSourceTagText() { return String.join(";", getTemplateTags()); }
+
+    public TemplateTagMatchMode getTemplateTagMatchMode() {
+        return templateTagMatchMode == null ? TemplateTagMatchMode.ALL : templateTagMatchMode;
+    }
+
+    @DataBoundSetter public void setTemplateTagMatchMode(TemplateTagMatchMode mode) {
+        templateTagMatchMode = mode;
+    }
+
+    @DataBoundSetter public void setSourceTagText(String text) {
+        try {
+            setTemplateTags(parseSourceTagText(text));
+        } catch (IllegalArgumentException ex) {
+            // Inactive radio blocks also submit their values. Validate in the cloud descriptor
+            // after the selection mode and all nested template fields have been bound.
+            setTemplateTag(null);
+            sourceTagInputError = ex.getMessage();
+        }
+    }
+
+    private static List<String> parseSourceTagText(String text) {
+        if (text == null || text.isBlank()) return List.of();
+        List<String> parts = List.of(text.split(";", -1));
+        if (parts.stream().anyMatch(String::isBlank)) {
+            throw new IllegalArgumentException("Enter a tag on each side of every semicolon.");
+        }
+        return parts;
+    }
+
+    @DataBoundSetter public void setTemplateTags(List<String> tags) {
+        if (tags == null) {
+            setTemplateTag(null);
+            return;
+        }
+        Map<String, String> unique = new LinkedHashMap<>();
+        for (String tag : tags) {
+            if (tag == null || tag.isBlank() || tag.contains(";") || tag.contains("\n") || tag.contains("\r")) {
+                throw new IllegalArgumentException("Template '" + name
+                        + "': templateTags entries must each contain one nonblank tag");
+            }
+            String trimmed = tag.trim();
+            unique.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
+        }
+        setTemplateTag(unique.size() == 1 ? unique.values().iterator().next() : null);
+        if (unique.size() > 1) templateTags = new ArrayList<>(unique.values());
+    }
+
     @DataBoundSetter public void setTemplateTag(String v) {
+        templateTags = null;
+        sourceTagInputError = null;
         this.templateTag = (v == null || v.isBlank()) ? null : v.trim();
     }
     @DataBoundSetter public void setOsType(OsType v) { this.osType = v != null ? v : OsType.LINUX; }
@@ -608,10 +669,12 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
                 }
             }
             case TAG -> {
-                if (template.getTemplateTag() == null) {
+                if (template.sourceTagInputError != null) {
+                    throw new Descriptor.FormException(template.sourceTagInputError, "sourceTagText");
+                }
+                if (template.getTemplateTags().isEmpty()) {
                     throw new Descriptor.FormException(
-                            "Template tag is required when matching templates by tag",
-                            "templateTag");
+                            "Enter at least one source template tag.", "sourceTagText");
                 }
             }
         }
@@ -1009,8 +1072,9 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
         }
 
         @POST
-        public FormValidation doCheckTemplateTag(
+        public FormValidation doCheckSourceTags(
                 @QueryParameter String value,
+                @QueryParameter TemplateTagMatchMode templateTagMatchMode,
                 @QueryParameter String node,
                 @QueryParameter String templateLocation,
                 @QueryParameter("selectedTargetNodes") String selectedTargetNodes,
@@ -1021,10 +1085,15 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
                 return FormValidation.ok();
             }
             if (value == null || value.isBlank()) {
-                return FormValidation.error("Template tag is required");
+                return FormValidation.error("Enter at least one source template tag.");
             }
-            return countTemplateMatchesForLocation(node, templateLocation, selectedTargetNodes,
-                    apiUrl, credentialsId, ignoreSslErrors, TemplateResolver.tagMatcher(value));
+            try {
+                return countTemplateMatchesForLocation(node, templateLocation, selectedTargetNodes,
+                        apiUrl, credentialsId, ignoreSslErrors,
+                        TemplateResolver.tagMatcher(parseSourceTagText(value), templateTagMatchMode));
+            } catch (IllegalArgumentException ex) {
+                return FormValidation.error(ex.getMessage());
+            }
         }
 
         private FormValidation countTemplateMatchesForLocation(

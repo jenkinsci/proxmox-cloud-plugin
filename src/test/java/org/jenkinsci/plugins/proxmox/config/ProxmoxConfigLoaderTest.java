@@ -864,4 +864,38 @@ class ProxmoxConfigLoaderTest {
         assertTrue(result.errors().stream().anyMatch(e -> e.contains("Java Distribution")),
                 "Error should mention Java Distribution, but errors were: " + result.errors());
     }
+
+    @Test
+    void sourceTagsOverrideAliasesByLayerAndInheritModeSeparately() {
+        Map<String, Object> yaml = new Yaml().load("""
+                cloudConfigurations:
+                  c: {name: c}
+                agentDefaults: {templateSelectionMode: TAG, templateTags: [Ubuntu, docker, ubuntu], templateTagMatchMode: ANY}
+                agentDefaults-pve1: {templateTag: 1234}
+                agentConfigurations:
+                  a: {cloudIds: [c], name: a, node: pve1}
+                  b: {cloudIds: [c], name: b, node: pve1, templateTags: [dev, ci], templateTagMatchMode: null, cloneTags: ci}
+                  c: {cloudIds: [c], name: c, templateLocation: EACH_TARGET_NODE, node: pve1, targetNodes: [pve1]}
+                """);
+        var templates = loader.convertYamlToObjects(loader.createConfigFromYaml(yaml, new ArrayList<>())).get(0).getTemplates();
+        assertEquals(List.of("1234", "dev;ci", "Ubuntu;docker"),
+                templates.stream().map(ProxmoxTemplate::getSourceTagText).toList());
+        assertEquals(List.of(TemplateTagMatchMode.ANY, TemplateTagMatchMode.ALL, TemplateTagMatchMode.ANY),
+                templates.stream().map(ProxmoxTemplate::getTemplateTagMatchMode).toList());
+        assertEquals("ci", templates.get(1).getCloneTags());
+        assertThrows(IllegalArgumentException.class, () -> loader.combineAgentConfig(null, null,
+                Map.of("templateTag", "x", "templateTags", List.of("y"))));
+    }
+
+    @Test
+    void rejectsInvalidSourceTagSelectors() {
+        for (String override : List.of("templateTags: []", "templateTags: null", "templateTag: null",
+                "templateTags: linux", "templateTags: [1]", "templateTags: [null]", "templateTags: [' ']",
+                "templateTags: ['a;b']", "templateTag: [a]", "templateTag: {a: b}", "templateTagMatchMode: SOMETIMES")) {
+            Map<String, Object> specific = new Yaml().load(override);
+            var config = loader.combineAgentConfig(Map.of("name", "t", "node", "pve1", "templateSelectionMode", "TAG",
+                    "templateTags", List.of("base")), null, specific);
+            assertThrows(IllegalArgumentException.class, () -> loader.createProxmoxTemplate(config), override);
+        }
+    }
 }

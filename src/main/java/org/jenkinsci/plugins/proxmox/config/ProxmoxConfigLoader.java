@@ -242,7 +242,22 @@ public class ProxmoxConfigLoader {
             template.setTemplateNameRegex(getStr(configMap, "templateNameRegex", null));
         }
         if (configMap.containsKey("templateTag")) {
+            Object legacy = configMap.get("templateTag");
+            if (legacy instanceof Map<?, ?> || legacy instanceof List<?>) {
+                throw new IllegalArgumentException("Template '" + name + "': templateTag must be a scalar");
+            }
             template.setTemplateTag(getStr(configMap, "templateTag", null));
+        }
+        if (configMap.get("templateTags") != null) {
+            if (!(configMap.get("templateTags") instanceof List<?> tags)
+                    || !tags.stream().allMatch(String.class::isInstance)) {
+                throw new IllegalArgumentException("Template '" + name + "': templateTags must be a list of strings");
+            }
+            template.setTemplateTags(tags.stream().map(String.class::cast).toList());
+        }
+        if (configMap.get("templateTagMatchMode") != null) {
+            template.setTemplateTagMatchMode(parseEnum(TemplateTagMatchMode.class,
+                    getStr(configMap, "templateTagMatchMode", null), "templateTagMatchMode"));
         }
         if (configMap.containsKey("cloneStrategy")) {
             template.setCloneStrategy(parseEnum(CloneStrategy.class,
@@ -364,9 +379,9 @@ public class ProxmoxConfigLoader {
                 }
             }
             case TAG -> {
-                if (template.getTemplateTag() == null) {
+                if (template.getTemplateTags().isEmpty()) {
                     throw new IllegalArgumentException("Agent template '" + name
-                            + "' missing required field: templateTag"
+                            + "' missing required field: templateTags (or templateTag)"
                             + " (required for templateSelectionMode TAG)");
                 }
             }
@@ -423,17 +438,24 @@ public class ProxmoxConfigLoader {
                                             Map<String, Object> nodeDefaults,
                                             Map<String, Object> specific) {
         Map<String, Object> combined = new LinkedHashMap<>();
-        if (agentDefaults != null) {
-            combined.putAll(agentDefaults);
-        }
-        if (nodeDefaults != null) {
-            combined.putAll(nodeDefaults);
-        }
-        if (specific != null) {
-            combined.putAll(specific);
-        }
+        overlayAgent(combined, agentDefaults, KEY_AGENT_DEFAULTS);
+        overlayAgent(combined, nodeDefaults, "node defaults");
+        overlayAgent(combined, specific, "individual agent");
         combined.remove(KEY_CLOUD_IDS);
         return combined;
+    }
+
+    private void overlayAgent(Map<String, Object> combined, Map<String, Object> layer, String context) {
+        if (layer == null) return;
+        if (layer.containsKey("templateTags")) {
+            if (layer.containsKey("templateTag")) {
+                throw new IllegalArgumentException(context + " contains both templateTag and templateTags");
+            }
+            combined.remove("templateTag");
+        } else if (layer.containsKey("templateTag")) {
+            combined.remove("templateTags");
+        }
+        combined.putAll(layer);
     }
 
     @SuppressWarnings("unchecked")
