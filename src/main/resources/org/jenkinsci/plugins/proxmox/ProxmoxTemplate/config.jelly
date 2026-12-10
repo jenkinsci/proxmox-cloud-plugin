@@ -162,6 +162,23 @@
                 </j:choose>
             </f:entry>
 
+            <j:choose>
+                <j:when test="${readOnlyMode}">
+                    <f:entry title="Clone tags" field="cloneTags">
+                        <pre class="jenkins-readonly">${instance.cloneTags == null ? 'Inherit source tags' : (instance.cloneTags == '' ? 'Clear all tags' : instance.cloneTags)}</pre>
+                    </f:entry>
+                </j:when>
+                <j:otherwise>
+                    <f:optionalBlock name="replaceCloneTags" title="Replace VM tags" inline="true"
+                                     checked="${instance.cloneTags != null}">
+                        <f:entry title="Clone tags" field="cloneTags">
+                            <f:textbox clazz="proxmox-clone-tags" title="Separate multiple tags with semicolons, for example jenkins-agent;ci;linux. Leave blank to clear all tags."/>
+                        </f:entry>
+                    </f:optionalBlock>
+                    <st:adjunct includes="org.jenkinsci.plugins.proxmox.ProxmoxTemplate.clone-tags"/>
+                </j:otherwise>
+            </j:choose>
+
             <f:entry title="CPU Cores (0 = inherit)" field="cores">
                 <f:number default="0" min="0" clazz="non-negative-number-required"
                           checkMessage="CPU cores must be >= 0"/>

@@ -9,5 +9,10 @@ public record VmConfig(Integer cores,
                         String sshkeys, // lgtm[jenkins/plaintext-storage]
                         String ipconfig0,
                         String nameserver,
-                        String searchdomain) {
+                        String searchdomain,
+                        String cloneTags) {
+    public VmConfig(Integer cores, Integer memory, String ciuser, String sshkeys, String ipconfig0,
+                    String nameserver, String searchdomain) {
+        this(cores, memory, ciuser, sshkeys, ipconfig0, nameserver, searchdomain, null);
+    }
 }

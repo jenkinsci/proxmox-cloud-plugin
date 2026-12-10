@@ -118,6 +118,13 @@ public class ProxmoxClient {
 
     public String configureVm(String node, int vmId, VmConfig config) {
         Map<String, String> params = new HashMap<>();
+        if (config.cloneTags() != null) {
+            if (config.cloneTags().isEmpty()) {
+                params.put("delete", "tags");
+            } else {
+                params.put("tags", config.cloneTags());
+            }
+        }
         if (config.cores() != null && config.cores() > 0) params.put("cores", String.valueOf(config.cores()));
         if (config.memory() != null && config.memory() > 0) params.put("memory", String.valueOf(config.memory()));
         if (config.ciuser() != null) params.put("ciuser", config.ciuser());

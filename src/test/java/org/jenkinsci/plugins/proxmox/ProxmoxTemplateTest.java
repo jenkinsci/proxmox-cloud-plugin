@@ -676,7 +676,9 @@ class ProxmoxTemplateTest {
         assertEquals(300, agent.getVmId());
         assertEquals("test-cloud", agent.getCloudName());
         assertEquals("pve1", agent.getProxmoxNode());
-        verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone")));
+        verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone"))
+                .withRequestBody(containing("jenkins-managed%3Bcloud%3Atest-cloud%3Btemplate%3At")));
+        verify(0, putRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config")));
         verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/status/start")));
     }
 
@@ -685,11 +687,18 @@ class ProxmoxTemplateTest {
         ProxmoxCloud cloud = cloudAtWireMock(registerCreds());
         ProxmoxTemplate template = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
         template.setTargetNodes(List.of("pve2"));
+        template.setOsType(OsType.WINDOWS);
+        template.setCloneTags("ci+linux ;_team");
+        stubFor(put(urlEqualTo("/api2/json/nodes/pve2/qemu/300/config"))
+                .withRequestBody(equalTo("tags=ci%2Blinux%3B_team"))
+                .inScenario("pre-start tags").whenScenarioStateIs("Started").willSetStateTo("configured")
+                .willReturn(okJson("{\"data\":null}")));
         stubFor(post(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone"))
                 .willReturn(okJson("{\"data\":\"UPID:clone\"}")));
         stubFor(get(urlPathMatching("/api2/json/nodes/pve1/tasks/.*/status"))
                 .willReturn(okJson("{\"data\":{\"status\":\"stopped\",\"exitstatus\":\"OK\"}}")));
         stubFor(post(urlEqualTo("/api2/json/nodes/pve2/qemu/300/status/start"))
+                .inScenario("pre-start tags").whenScenarioStateIs("configured")
                 .willReturn(okJson("{\"data\":\"UPID:start\"}")));
         stubFor(get(urlPathMatching("/api2/json/nodes/pve2/tasks/.*/status"))
                 .willReturn(okJson("{\"data\":{\"status\":\"stopped\",\"exitstatus\":\"OK\"}}")));
@@ -701,6 +710,19 @@ class ProxmoxTemplateTest {
                 .withRequestBody(containing("target=pve2")));
         verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve2/qemu/300/status/start")));
         verify(0, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/status/start")));
+    }
+
+    @Test
+    void existingConfigFailuresPreserveTheirExceptionType() {
+        ProxmoxCloud cloud = cloudAtWireMock(registerCreds());
+        ProxmoxTemplate template = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
+        template.setMemory(8192);
+        stubMinimalProvision(300);
+        stubFor(put(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config"))
+                .withRequestBody(equalTo("memory=8192"))
+                .willReturn(aResponse().withStatus(403)));
+        assertThrows(org.jenkinsci.plugins.proxmox.api.ProxmoxAuthorizationException.class,
+                () -> template.provision(cloud, hudson.model.TaskListener.NULL, 300, null));
     }
 
     @Test
@@ -860,6 +882,7 @@ class ProxmoxTemplateTest {
         assertEquals(TemplateSelectionMode.STATIC_ID, t.getTemplateSelectionMode());
         assertNull(t.getTemplateNameRegex());
         assertNull(t.getTemplateTag());
+        assertNull(t.getCloneTags());
         assertEquals(9000, t.getTemplateVmId());
         assertEquals(TemplateLocation.FIXED_NODE, t.getTemplateLocation());
         assertEquals(List.of("pve1"), t.getTargetNodes());
@@ -973,6 +996,21 @@ class ProxmoxTemplateTest {
     void buildVmConfigReturnsNullWhenNothingSet() {
         ProxmoxTemplate t = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
         assertNull(t.buildVmConfig(null));
+    }
+
+    @Test
+    void existingOverridesIndividuallyRequireConfigWithoutCloneTags() {
+        List<java.util.function.Consumer<ProxmoxTemplate>> overrides = List.of(
+                t -> t.setCores(2), t -> t.setMemory(2048), t -> t.setCiUser("jenkins"),
+                t -> t.setIpConfig("ip=dhcp"), t -> t.setNameserver("192.0.2.1"),
+                t -> t.setSearchDomain("example.org"));
+        for (var override : overrides) {
+            ProxmoxTemplate template = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
+            override.accept(template);
+            assertNull(template.buildVmConfig(null).cloneTags());
+        }
+        ProxmoxTemplate keyOnly = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
+        assertNull(keyOnly.buildVmConfig("ssh-ed25519 AAA").cloneTags());
     }
 
     @Test
@@ -1121,6 +1159,62 @@ class ProxmoxTemplateTest {
         assertEquals(TemplateSelectionMode.NAME_REGEX, savedTemplate.getTemplateSelectionMode());
         assertEquals("agent-.*", savedTemplate.getTemplateNameRegex());
         assertEquals(0, savedTemplate.getTemplateVmId());
+    }
+
+    @Test
+    void cloneTagsFormPersistsReplacementClearAndInheritance() throws Exception {
+        ProxmoxCloud cloud = cloudAtWireMock(registerCreds());
+        stubTemplateListWithCtimes();
+        stubFor(get(urlEqualTo("/api2/json/nodes"))
+                .willReturn(okJson("{\"data\":[{\"node\":\"pve1\",\"status\":\"online\"}]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/storage")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/pools")).willReturn(okJson("{\"data\":[]}")));
+        ProxmoxTemplate template = new ProxmoxTemplate("dyn", "pve1", 0, "linux", 1);
+        template.setTemplateSelectionMode(TemplateSelectionMode.NAME_REGEX);
+        template.setTemplateNameRegex("agent-.*");
+        cloud.setTemplates(List.of(template));
+        j.jenkins.clouds.add(cloud);
+        JenkinsRule.WebClient wc = j.createWebClient();
+        wc.getOptions().setThrowExceptionOnScriptError(false);
+        String previous = null;
+        for (String value : new String[]{"jenkins-agent;ci", "", null}) {
+            org.htmlunit.html.HtmlPage page = wc.goTo(cloud.getUrl() + "configure");
+            wc.waitForBackgroundJavaScript(1000);
+            var form = page.getFormByName("config");
+            var chunk = form.querySelector("div.repeated-chunk");
+            org.htmlunit.html.HtmlInput input = chunk.querySelector("input.proxmox-clone-tags");
+            org.htmlunit.html.HtmlCheckBoxInput toggle = chunk.querySelector("input[name=replaceCloneTags]");
+            assertEquals(previous != null, toggle.isChecked());
+            assertEquals(previous == null, input.isDisabled());
+            assertTrue(input.getAttribute("title").contains("semicolons"));
+            if (toggle.isChecked() != (value != null)) {
+                page.executeJavaScript("document.querySelector('.repeated-chunk input[name=replaceCloneTags]').click()");
+            }
+            assertEquals(value != null, toggle.isChecked(), "checkbox state after click");
+            assertEquals(value == null, input.isDisabled());
+            if (value != null) input.setValue(value);
+            j.submit(form);
+            j.jenkins.reload();
+            cloud = (ProxmoxCloud) j.jenkins.getCloud("test-cloud");
+            assertEquals(value, cloud.getTemplates().get(0).getCloneTags());
+            previous = value;
+        }
+        org.htmlunit.html.HtmlPage invalidPage = wc.goTo(cloud.getUrl() + "configure");
+        invalidPage.executeJavaScript("document.querySelector('.repeated-chunk input[name=replaceCloneTags]').click()");
+        org.htmlunit.html.HtmlInput invalid = invalidPage.querySelector(".repeated-chunk input.proxmox-clone-tags");
+        invalid.setValue("broken;;list");
+        var failure = assertThrows(org.htmlunit.FailingHttpStatusCodeException.class,
+                () -> j.submit(invalidPage.getFormByName("config")));
+        assertTrue(failure.getResponse().getContentAsString().contains("cloneTags"));
+        assertNull(cloud.getTemplates().get(0).getCloneTags());
+
+        cloud.setConfigManaged(true);
+        org.jenkinsci.plugins.proxmox.config.ProxmoxCloudConfigSync.get().setAllowManualChanges(false);
+        org.htmlunit.html.HtmlPage readOnly = wc.goTo(cloud.getUrl() + "configure");
+        assertNull(readOnly.querySelector(".repeated-chunk input.proxmox-clone-tags"));
+        assertTrue(readOnly.asNormalizedText().contains("Inherit source tags")
+                || readOnly.asXml().contains("Inherit source tags"));
     }
 
     @Test
