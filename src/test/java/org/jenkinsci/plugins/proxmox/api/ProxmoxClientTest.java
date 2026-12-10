@@ -280,14 +280,10 @@ class ProxmoxClientTest {
         stubFor(put(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config"))
                 .willReturn(okJson("{\"data\":null}")));
 
-        client.setNetworkBridge("pve1", 300, "vmbr1");
+        client.setNetworkBridge("pve1", 300, "buildnet");
 
-        // The PUT body is form-url-encoded, so '=' -> %3D, ':' -> %3A, ',' -> %2C.
         verify(putRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config"))
-                .withRequestBody(containing("net0="))
-                .withRequestBody(containing("bridge%3Dvmbr1"))     // new bridge applied
-                .withRequestBody(containing("virtio%3DBC%3A24"))   // NIC model + MAC preserved
-                .withRequestBody(containing("firewall%3D1")));     // other net0 options preserved
+                .withFormParam("net0", equalTo("virtio=BC:24:11:2A:3B:4C,bridge=buildnet,firewall=1")));
     }
 
     @Test

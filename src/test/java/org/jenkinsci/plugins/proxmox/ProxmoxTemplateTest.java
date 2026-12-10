@@ -449,33 +449,31 @@ class ProxmoxTemplateTest {
     }
 
     @Test
-    void doFillNetworkBridgeItemsListsOnlyBridges() {
+    void doFillNetworkBridgeItemsUsesGuestBridgesCommonToSelectedTargets() {
         String cred = registerCreds();
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":["
-                + "{\"iface\":\"vmbr0\",\"type\":\"bridge\",\"active\":1},"
-                + "{\"iface\":\"eno1\",\"type\":\"eth\",\"active\":1}]}")));
-        ListBoxModel m = descriptor().doFillNetworkBridgeItems(
-                "pve1", null, "", apiUrl(), cred, false);
-        assertTrue(m.stream().anyMatch(o -> o.value.equals("vmbr0")));
-        assertFalse(m.stream().anyMatch(o -> o.value.equals("eno1")));
-    }
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network?type=any_bridge")).willReturn(okJson("""
+                {"data":[{"iface":"vmbr0","type":"bridge"},{"iface":"ovs0","type":"OVSBridge"},
+                         {"iface":"buildnet","type":"vnet"},{"iface":"east","type":"vnet"}]}
+                """)));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve2/network?type=any_bridge")).willReturn(okJson("""
+                {"data":[{"iface":"vmbr0","type":"bridge"},{"iface":"buildnet","type":"vnet"}]}
+                """)));
 
-    @Test
-    void doFillNetworkBridgeItemsListsOnlyBridgesCommonToAllTargets() {
-        String cred = registerCreds();
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":["
-                + "{\"iface\":\"vmbr0\",\"type\":\"bridge\",\"active\":1},"
-                + "{\"iface\":\"vmbr1\",\"type\":\"bridge\",\"active\":1}]}")));
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve2/network")).willReturn(okJson("{\"data\":["
-                + "{\"iface\":\"vmbr0\",\"type\":\"bridge\",\"active\":1},"
-                + "{\"iface\":\"vmbr2\",\"type\":\"bridge\",\"active\":1}]}")));
+        var single = descriptor().doFillNetworkBridgeItems("pve1", null, "", apiUrl(), cred, false);
+        assertEquals(List.of("", "vmbr0", "ovs0", "buildnet", "east"),
+                single.stream().map(o -> o.value).toList());
 
-        ListBoxModel model = descriptor().doFillNetworkBridgeItems(
-                "pve1", "pve1,pve2", "", apiUrl(), cred, false);
+        var common = descriptor().doFillNetworkBridgeItems("pve1", "pve1,pve2", "", apiUrl(), cred, false);
+        assertEquals(List.of("", "vmbr0", "buildnet"), common.stream().map(o -> o.value).toList());
 
-        assertTrue(model.stream().anyMatch(option -> option.value.equals("vmbr0")));
-        assertFalse(model.stream().anyMatch(option -> option.value.equals("vmbr1")));
-        assertFalse(model.stream().anyMatch(option -> option.value.equals("vmbr2")));
+        var saved = descriptor().doFillNetworkBridgeItems("pve1", "pve1,pve2", "east", apiUrl(), cred, false);
+        assertEquals("east (unavailable)", saved.get(3).name);
+        assertEquals("east", saved.get(3).value);
+
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve2/network?type=any_bridge")).willReturn(aResponse().withStatus(403)));
+        var failed = descriptor().doFillNetworkBridgeItems("pve1", "pve1,pve2", "east", apiUrl(), cred, false);
+        assertEquals(List.of("", "east"), failed.stream().map(o -> o.value).toList());
+        assertEquals("east (unavailable)", failed.get(1).name);
     }
 
     @Test
@@ -1144,7 +1142,7 @@ class ProxmoxTemplateTest {
         stubFor(get(urlEqualTo("/api2/json/nodes"))
                 .willReturn(okJson("{\"data\":[{\"node\":\"pve1\",\"status\":\"online\"}]}")));
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/storage")).willReturn(okJson("{\"data\":[]}")));
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network?type=any_bridge")).willReturn(okJson("{\"data\":[]}")));
         stubFor(get(urlEqualTo("/api2/json/pools")).willReturn(okJson("{\"data\":[]}")));
 
         ProxmoxCloud cloud = cloudAtWireMock(cred);
@@ -1174,7 +1172,7 @@ class ProxmoxTemplateTest {
         stubFor(get(urlEqualTo("/api2/json/nodes"))
                 .willReturn(okJson("{\"data\":[{\"node\":\"pve1\",\"status\":\"online\"}]}")));
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/storage")).willReturn(okJson("{\"data\":[]}")));
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network?type=any_bridge")).willReturn(okJson("{\"data\":[]}")));
         stubFor(get(urlEqualTo("/api2/json/pools")).willReturn(okJson("{\"data\":[]}")));
         ProxmoxTemplate template = new ProxmoxTemplate("dyn", "pve1", 0, "linux", 1);
         template.setTemplateSelectionMode(TemplateSelectionMode.NAME_REGEX);
@@ -1234,7 +1232,7 @@ class ProxmoxTemplateTest {
         stubFor(get(urlEqualTo("/api2/json/nodes"))
                 .willReturn(okJson("{\"data\":[{\"node\":\"pve1\",\"status\":\"online\"}]}")));
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/storage")).willReturn(okJson("{\"data\":[]}")));
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network?type=any_bridge")).willReturn(okJson("{\"data\":[]}")));
         stubFor(get(urlEqualTo("/api2/json/pools")).willReturn(okJson("{\"data\":[]}")));
 
         ProxmoxCloud cloud = cloudAtWireMock(cred);
@@ -1266,7 +1264,7 @@ class ProxmoxTemplateTest {
         stubFor(get(urlEqualTo("/api2/json/nodes"))
                 .willReturn(okJson("{\"data\":[{\"node\":\"pve1\",\"status\":\"online\"}]}")));
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/storage")).willReturn(okJson("{\"data\":[]}")));
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network")).willReturn(okJson("{\"data\":[]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/network?type=any_bridge")).willReturn(okJson("{\"data\":[]}")));
         stubFor(get(urlEqualTo("/api2/json/pools")).willReturn(okJson("{\"data\":[]}")));
         var template = new ProxmoxTemplate("legacy", "pve1", 0, "linux", 1);
         template.setTemplateSelectionMode(TemplateSelectionMode.TAG);

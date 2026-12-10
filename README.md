@@ -150,7 +150,7 @@ Save the output. You will need:
 | `VM.GuestAgent.Audit` | Query guest agent for IP address (v9.x; on v8.x use `VM.Monitor` instead) |
 | `Datastore.AllocateSpace` | Allocate disk space for clones |
 | `Datastore.Audit` | List available storage pools |
-| `SDN.Use` | Use network bridges |
+| `SDN.Use` | Attach bridges and SDN VNets. Requires use on the VNet or the applicable VLAN paths for tagged or trunked NICs. |
 | `Sys.Audit` | Detect standalone Proxmox and read cluster membership for placement configuration |
 
 `Sys.Audit` must be assigned at `/` because Proxmox protects cluster topology at the root ACL path.
@@ -316,7 +316,7 @@ Under **Advanced → Proxmox Resources**:
 | CPU Cores | `0` | 0 = inherit from template |
 | Memory MB | `0` | 0 = inherit from template |
 | Disk Size GB | `10` | Resize scsi0 after clone. 0 = keep template size |
-| Network Bridge | *(blank)* | Bridge for the clone's network interface (e.g. `vmbr0`). Blank = inherit from template |
+| Network Bridge | *(blank)* | Bridge or SDN VNet for the clone's primary NIC (`net0`). Choices are common to all selected Agent Nodes. Blank inherits the source bridge. |
 | Replace VM tags | Unchecked | Enable to replace inherited tags before startup. Separate tags with semicolons, for example `jenkins-agent;ci`. An empty value clears all tags. |
 
 Under **Advanced → Agent Settings**:

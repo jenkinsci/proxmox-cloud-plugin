@@ -931,8 +931,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
                 Set<String> common = new LinkedHashSet<>();
                 boolean first = true;
                 for (String targetNode : nodes) {
-                    Set<String> onNode = client.getNetworkDevices(targetNode).stream()
-                            .filter(NetworkDevice::isBridge)
+                    Set<String> onNode = client.getNetworkBridges(targetNode).stream()
                             .map(NetworkDevice::iface)
                             .collect(Collectors.toCollection(LinkedHashSet::new));
                     if (first) {

@@ -1,3 +1,6 @@
 <div>
-    Proxmox network bridge (e.g. "vmbr0"). Leave blank to inherit from template.
+    Select a bridge or SDN VNet for the clone's primary network interface (<code>net0</code>).
+    Choices are visible to the cloud token on every selected Agent Node.
+    Attaching the NIC requires <code>SDN.Use</code> on the network or the applicable VLANs.
+    Leave blank to inherit the source template's bridge.
 </div>
