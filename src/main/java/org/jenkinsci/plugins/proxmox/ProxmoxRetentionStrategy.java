@@ -1,6 +1,9 @@
 package org.jenkinsci.plugins.proxmox;
 
+import hudson.slaves.OfflineCause;
 import hudson.slaves.RetentionStrategy;
+import jenkins.model.Jenkins;
+import org.jenkinsci.plugins.proxmox.ProxmoxComputer.LaunchDeferral;
 
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -32,6 +35,7 @@ public class ProxmoxRetentionStrategy extends RetentionStrategy<ProxmoxComputer>
     @Override
     public long check(ProxmoxComputer c) {
         if (c.isOffline() && !c.isConnecting()) {
+            launchIfReady(c);
             return 1;
         }
 
@@ -71,7 +75,23 @@ public class ProxmoxRetentionStrategy extends RetentionStrategy<ProxmoxComputer>
 
     @Override
     public void start(ProxmoxComputer c) {
-        c.connect(false);
+        if (c.isTemporarilyOffline()) {
+            c.setLaunchDeferral(LaunchDeferral.OPERATOR_HOLD);
+        } else {
+            c.connect(false);
+        }
+    }
+
+    private void launchIfReady(ProxmoxComputer c) {
+        LaunchDeferral deferral = c.getLaunchDeferral();
+        if (deferral == null || c.isTemporarilyOffline() || c.getOfflineCause() instanceof OfflineCause.UserCause) {
+            return;
+        }
+        ProxmoxAgent agent = c.getNode();
+        if (agent != null && (deferral == LaunchDeferral.OPERATOR_HOLD
+                || Jenkins.get().getCloud(agent.getCloudName()) instanceof ProxmoxCloud)) {
+            c.connect(false);
+        }
     }
 
     private void terminate(ProxmoxAgent agent) {
