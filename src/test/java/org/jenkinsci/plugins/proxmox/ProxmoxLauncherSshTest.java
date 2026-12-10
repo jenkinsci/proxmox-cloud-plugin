@@ -20,14 +20,19 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -147,6 +152,124 @@ class ProxmoxLauncherSshTest {
         launcher.installJava("1.2.3.4", nullLog()); // no exception => install + verify succeeded
     }
 
+    private static class SetupConnection implements ProxmoxLauncher.SshConnection {
+        final List<String> commands = new ArrayList<>();
+        Integer checkStatus = 1;
+        Integer initStatus = 0;
+        String initOutput = "";
+        int blockedStep;
+        final AtomicInteger closes = new AtomicInteger();
+
+        @Override public boolean authenticateWithPublicKey(String u, char[] k) { return true; }
+        @Override public boolean authenticateWithPassword(String u, String p) { return true; }
+        @Override public void close() { closes.incrementAndGet(); }
+
+        @Override
+        public ProxmoxLauncher.SshExecResult exec(String command, int timeout) throws InterruptedException {
+            commands.add(command);
+            if (blockedStep == commands.size()) Thread.sleep(60_000);
+            Integer status = switch (commands.size()) {
+                case 1 -> checkStatus;
+                case 2 -> initStatus;
+                default -> Integer.valueOf(0);
+            };
+            return new ProxmoxLauncher.SshExecResult(commands.size() == 2 ? initOutput : "", "", status);
+        }
+    }
+
+    private String javaSetup(SetupConnection conn, long timeout, long interval) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        var exec = Executors.newSingleThreadExecutor();
+        try (PrintStream log = new PrintStream(bytes)) {
+            launcher(JavaDistribution.OPENJDK).runJavaSetup(conn, "package-install", log, exec, timeout, interval);
+        } finally {
+            exec.shutdownNow();
+        }
+        return bytes.toString(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void javaSetupReportsOnlyStagesActuallyRun() throws Exception {
+        SetupConnection existing = new SetupConnection();
+        existing.checkStatus = 0;
+        String available = javaSetup(existing, 5000, 1000);
+        assertTrue(available.contains("Checking for Java"));
+        assertFalse(available.contains("Installing"));
+        assertEquals(1, existing.commands.size());
+
+        SetupConnection missing = new SetupConnection();
+        String installs = javaSetup(missing, 5000, 1000);
+        assertTrue(installs.contains("Waiting for cloud-init"));
+        assertTrue(installs.contains("cloud-init finished."));
+        assertTrue(installs.indexOf("Installing OpenJDK 21") > installs.indexOf("cloud-init finished."));
+        assertTrue(missing.commands.get(1).contains("cloud-init status --wait"));
+        assertTrue(missing.commands.get(2).contains("package-install"));
+
+        SetupConnection warning = new SetupConnection();
+        warning.initStatus = 2;
+        warning.initOutput = """
+                {"recoverable_errors":{"DEPRECATED":["Use users instead.","Use users instead."],"WARNING":["line\\nwrapped"]},
+                 "errors":["module error"], "unrelated":"omit this field"}
+                """;
+        String log = javaSetup(warning, 5000, 1000);
+        assertTrue(log.contains("exit status 2. Continuing"));
+        assertEquals(1, log.lines().filter(line -> line.equals("[Proxmox] cloud-init DEPRECATED: Use users instead.")).count());
+        assertTrue(log.contains("[Proxmox] cloud-init WARNING: line wrapped"));
+        assertTrue(log.contains("[Proxmox] cloud-init ERROR: module error"));
+        assertFalse(log.contains("omit this field"));
+        assertEquals(3, warning.commands.size());
+    }
+
+    @Test
+    void cloudInitDiagnosticsAreBestEffort() throws Exception {
+        for (String output : List.of("", "invalid {", "{}", "{\"recoverable_errors\":{\"WARNING\":[null,\"\"],\"other\":null},\"errors\":[null,\" \"]}")) {
+            SetupConnection warning = new SetupConnection();
+            warning.initStatus = 2;
+            warning.initOutput = output;
+            String log = javaSetup(warning, 5000, 1000);
+            assertTrue(log.contains("No cloud-init warning details available"));
+            assertTrue(log.contains("Installing OpenJDK"));
+        }
+        SetupConnection unavailable = new SetupConnection();
+        unavailable.initStatus = 127;
+        assertFalse(javaSetup(unavailable, 5000, 1000).contains("warning details"));
+    }
+
+    @Test
+    void missingSshExitStatusDoesNotStartPackages() {
+        SetupConnection check = new SetupConnection();
+        check.checkStatus = null;
+        assertTrue(assertThrows(IOException.class, () -> javaSetup(check, 5000, 1000))
+                .getMessage().contains("Java check"));
+        SetupConnection wait = new SetupConnection();
+        wait.initStatus = null;
+        assertTrue(assertThrows(IOException.class, () -> javaSetup(wait, 5000, 1000))
+                .getMessage().contains("cloud-init wait"));
+        assertEquals(2, wait.commands.size());
+    }
+
+    @Test
+    void javaSetupReportsActiveStageAndClosesOnDeadline() throws Exception {
+        for (int blocked : List.of(2, 3)) {
+            SetupConnection conn = new SetupConnection();
+            conn.blockedStep = blocked;
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            var exec = Executors.newSingleThreadExecutor();
+            try (PrintStream log = new PrintStream(bytes)) {
+                IOException failure = assertThrows(IOException.class, () -> launcher(JavaDistribution.OPENJDK)
+                        .runJavaSetup(conn, "package-install", log, exec, 500, 50));
+                String stage = blocked == 2 ? "waiting for cloud-init" : "installing OpenJDK 21";
+                assertTrue(failure.getMessage().contains("while " + stage));
+                assertEquals(blocked == 2, failure.getMessage().contains("has not started"));
+                assertTrue(bytes.toString(java.nio.charset.StandardCharsets.UTF_8).contains("Still " + stage));
+                assertEquals(blocked, conn.commands.size());
+                assertEquals(1, conn.closes.get());
+            } finally {
+                exec.shutdownNow();
+            }
+        }
+    }
+
     @Test
     void installJavaUsesPublicKeyAuth() throws Exception {
         SystemCredentialsProvider.getInstance().getCredentials().add(new BasicSSHUserPrivateKey(
@@ -203,7 +326,7 @@ class ProxmoxLauncherSshTest {
 
     @Test
     void installJavaSkippedWhenDistributionNone() throws Exception {
-        // NONE => getInstallCommand returns null, so installJava returns before any credential/SSH work.
+        // NONE skips all credential/SSH work.
         launcher(JavaDistribution.NONE).installJava("1.2.3.4", nullLog());
     }
 
@@ -394,7 +517,8 @@ class ProxmoxLauncherSshTest {
             @Override public boolean authenticateWithPublicKey(String u, char[] k) { return true; }
             @Override public boolean authenticateWithPassword(String u, String p) { return true; }
             @Override public ProxmoxLauncher.SshExecResult exec(String c, int t) throws InterruptedException {
-                Thread.sleep(1_500); // longer than the 1s connect/auth cap, well under the install budget
+                if (c.startsWith("which java")) return new ProxmoxLauncher.SshExecResult("", "", 1);
+                if (c.contains("apt-get install")) Thread.sleep(1_500);
                 return new ProxmoxLauncher.SshExecResult("openjdk version \"21\"", "", 0);
             }
             @Override public void close() {}

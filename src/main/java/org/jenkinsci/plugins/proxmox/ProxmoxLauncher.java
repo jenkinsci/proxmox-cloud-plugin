@@ -4,6 +4,9 @@ import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.common.StandardUsernameCredentials;
 import com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials;
+import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
+import com.google.gson.annotations.SerializedName;
 import com.trilead.ssh2.Connection;
 import com.trilead.ssh2.Session;
 import hudson.model.TaskListener;
@@ -29,7 +32,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -250,11 +255,8 @@ public class ProxmoxLauncher extends ComputerLauncher {
 
     // Package-private for unit testing (via an injected SshConnectionFactory).
     void installJava(String host, PrintStream log) throws IOException, InterruptedException {
-        String installCmd = javaDistribution.getInstallCommand(javaMajorVersion);
+        String installCmd = javaDistribution.getPackageInstallCommand(javaMajorVersion);
         if (installCmd == null) return;
-
-        log.println("[Proxmox] Installing " + javaDistribution.getDisplayName()
-                + " " + javaMajorVersion + "...");
 
         StandardUsernameCredentials creds = CredentialsMatchers.firstOrNull(
                 CredentialsProvider.lookupCredentialsInItemGroup(
@@ -272,9 +274,7 @@ public class ProxmoxLauncher extends ComputerLauncher {
         long installTimeoutMs = Math.max((long) startupWaitSeconds * 1000, JAVA_INSTALL_TIMEOUT_MS);
         ExecutorService exec = newSshExecutor(host);
         try (SshConnection conn = connectAndAuth(host, creds, exec, connectTimeoutMs)) {
-            String command = "which java >/dev/null 2>&1 && java -version 2>&1 || "
-                    + "sudo bash -c '" + installCmd.replace("'", "'\\''") + "'";
-            execRemoteCommand(conn, command, log, "Java installation", exec, installTimeoutMs);
+            runJavaSetup(conn, installCmd, log, exec, installTimeoutMs, TimeUnit.MINUTES.toMillis(2));
 
             String verifyCmd = "java -version 2>&1"
                     + " || { JAVA_BIN=$(find /usr/lib/jvm -name java -path '*/bin/java' -type f 2>/dev/null | head -1);"
@@ -291,6 +291,90 @@ public class ProxmoxLauncher extends ComputerLauncher {
                     .forEach(line -> log.println("[Proxmox]   " + line));
         } finally {
             exec.shutdownNow();
+        }
+    }
+
+    // Checking Java, waiting for cloud-init and installing packages share the original setup budget.
+    void runJavaSetup(SshConnection conn, String installCmd, PrintStream log, ExecutorService exec,
+                      long timeoutMs, long progressIntervalMs) throws IOException, InterruptedException {
+        String distribution = javaDistribution.getDisplayName() + " " + javaMajorVersion;
+        AtomicReference<String> stage = new AtomicReference<>("checking for Java");
+        long start = System.nanoTime();
+        long deadline = start + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        Future<?> setup = exec.submit(() -> {
+            log.println("[Proxmox] Checking for Java...");
+            SshExecResult check = conn.exec("which java >/dev/null 2>&1 && java -version 2>&1", startupWaitSeconds);
+            if (check.exitStatus() == null) throw new IOException("Java check returned no SSH exit status");
+            if (check.exitStatus() == 0) {
+                return null;
+            }
+            stage.set("waiting for cloud-init");
+            log.println("[Proxmox] Java is unavailable. Waiting for cloud-init before installing " + distribution + "...");
+            SshExecResult init = conn.exec("sudo bash -c 'cloud-init status --wait >/dev/null; rc=$?; "
+                    + "if [ \"$rc\" -eq 2 ]; then cloud-init status --long --format json; fi; exit \"$rc\"'", startupWaitSeconds);
+            // Older images may lack cloud-init or return a warning. The original installer continued in both cases.
+            if (init.exitStatus() == null) throw new IOException("cloud-init wait returned no SSH exit status");
+            if (init.exitStatus() == 0) {
+                log.println("[Proxmox] cloud-init finished.");
+            } else {
+                if (init.exitStatus() == 2) logCloudInitWarnings(init.stdout(), log);
+                log.println("[Proxmox] cloud-init wait returned exit status " + init.exitStatus()
+                        + ". Continuing with Java setup.");
+            }
+            stage.set("installing " + distribution);
+            log.println("[Proxmox] Installing " + distribution + "...");
+            String command = "sudo bash -c '" + installCmd.replace("'", "'\\''") + "'";
+            checkedOutput(conn.exec(command, startupWaitSeconds), log, "Java installation");
+            return null;
+        });
+        try {
+            while (true) {
+                long remaining = deadline - System.nanoTime();
+                try {
+                    setup.get(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(progressIntervalMs)), TimeUnit.NANOSECONDS);
+                    return;
+                } catch (TimeoutException e) {
+                    String current = stage.get();
+                    if (System.nanoTime() - deadline >= 0) {
+                        setup.cancel(true);
+                        closeQuietly(conn);
+                        String detail = current.equals("waiting for cloud-init") ? " Package installation has not started." : "";
+                        throw new IOException("Java setup timed out after " + TimeUnit.MILLISECONDS.toSeconds(timeoutMs)
+                                + "s while " + current + "." + detail + " Increase Startup Wait for this template if needed.");
+                    }
+                    log.println("[Proxmox] Still " + current + " ("
+                            + TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) + "s elapsed in Java setup).");
+                }
+            }
+        } catch (ExecutionException e) {
+            throw unwrap(e, "Java setup failed while " + stage.get());
+        }
+    }
+
+    private record CloudInitStatus(@SerializedName("recoverable_errors") Map<String, List<String>> warnings,
+                                   List<String> errors) {}
+
+    private static void logCloudInitWarnings(String output, PrintStream log) {
+        var reasons = new LinkedHashSet<String>();
+        try {
+            CloudInitStatus status = new Gson().fromJson(output, CloudInitStatus.class);
+            if (status != null) {
+                if (status.warnings() != null) {
+                    status.warnings().forEach((level, messages) -> {
+                        if (messages != null) messages.stream().filter(message -> message != null && !message.isBlank())
+                                .forEach(message -> reasons.add(level + ": " + message));
+                    });
+                }
+                if (status.errors() != null) status.errors().stream().filter(message -> message != null && !message.isBlank())
+                        .forEach(message -> reasons.add("ERROR: " + message));
+            }
+        } catch (JsonParseException ignored) {
+            // A missing or incompatible status report must not prevent Java setup.
+        }
+        if (reasons.isEmpty()) {
+            log.println("[Proxmox] No cloud-init warning details available. Check cloud-init status --long in the guest.");
+        } else {
+            reasons.forEach(reason -> log.println("[Proxmox] cloud-init " + reason.replaceAll("[\\p{Cntrl}]+", " ")));
         }
     }
 
@@ -363,7 +447,10 @@ public class ProxmoxLauncher extends ComputerLauncher {
     private String execRemoteCommand(SshConnection conn, String command, PrintStream log,
                                       String description, ExecutorService exec, long timeoutMs)
             throws IOException, InterruptedException {
-        SshExecResult result = runBounded(conn, command, exec, timeoutMs, description);
+        return checkedOutput(runBounded(conn, command, exec, timeoutMs, description), log, description);
+    }
+
+    private static String checkedOutput(SshExecResult result, PrintStream log, String description) throws IOException {
         Integer exitCode = result.exitStatus();
         if (exitCode == null || exitCode != 0) {
             log.println("[Proxmox] " + description + " output: " + result.stdout());

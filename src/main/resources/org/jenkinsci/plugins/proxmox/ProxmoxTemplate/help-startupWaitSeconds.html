@@ -2,4 +2,8 @@
     Maximum seconds to wait for VM boot, guest agent IP, SSH connectivity, and SSH authentication
     to become ready. Default: 60. Windows clones finalise sysprep on first boot before SSH
     authentication works, so 300 is recommended for Windows templates.
+    <p>Linux Java auto-installation shares one setup timeout across checking for Java,
+    waiting for cloud-init, and installing packages. This timeout is 300 seconds or Startup Wait,
+    whichever is greater. Increase Startup Wait above 300 seconds if first-boot updates or package
+    installation need longer. The launch log shows which step is running.</p>
 </div>
