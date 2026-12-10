@@ -258,6 +258,12 @@ public class ProxmoxClient {
         return get("/api2/json/nodes/" + node + "/network", new TypeToken<List<NetworkDevice>>() {}.getType());
     }
 
+    /** Guest bridge choices for this node, including applied SDN VNets visible to the token. */
+    public List<NetworkDevice> getNetworkBridges(String node) {
+        return get("/api2/json/nodes/" + node + "/network?type=any_bridge",
+                new TypeToken<List<NetworkDevice>>() {}.getType());
+    }
+
     public List<ResourcePool> getPools() {
         return get("/api2/json/pools", new TypeToken<List<ResourcePool>>() {}.getType());
     }
