@@ -6,7 +6,8 @@ package org.jenkinsci.plugins.proxmox.config;
  *
  * <p>{@code SSHLauncher} launches the agent with a hardcoded {@code cd "<workDir>" && java ...}
  * command. {@code &&} is a valid statement separator in {@code cmd.exe} and in PowerShell 7+
- * ({@code pwsh}), so those shells run the command as-is. Windows PowerShell 5.x rejects it
+ * ({@code pwsh}). For drive-letter paths, {@code cmd.exe} needs a prefix to switch drives before
+ * the upstream {@code cd}. PowerShell 7+ runs the upstream command as-is. Windows PowerShell 5.x rejects it
  * ("The token '&amp;&amp;' is not a valid statement separator in this version") and the agent JVM
  * never starts. For PowerShell the command is wrapped as {@code cmd /c '<command>'}: PowerShell
  * treats the single-quoted body as one literal argument (so it never tries to parse {@code &&}) and
@@ -22,10 +23,10 @@ package org.jenkinsci.plugins.proxmox.config;
  * agents; Linux agents never wrap the command.
  */
 public enum WindowsLoginShell {
-    /** Detect the shell at launch and wrap only if it rejects {@code &&}. Resolves to CMD or POWERSHELL. */
+    /** Detect the shell at launch and apply its command options. */
     AUTO("Auto-detect (recommended)", "", ""),
 
-    /** {@code cmd.exe} (the OpenSSH default when no {@code DefaultShell} is set). Needs no wrapper. */
+    /** {@code cmd.exe}, the OpenSSH default when no {@code DefaultShell} is set. */
     CMD("Command Prompt (cmd.exe)", "", ""),
 
     /**
@@ -50,8 +51,7 @@ public enum WindowsLoginShell {
     }
 
     /**
-     * Prefix prepended to {@code SSHLauncher}'s agent-start command so it runs under this shell.
-     * Empty when the shell already accepts {@code SSHLauncher}'s {@code &&} syntax.
+     * Static prefix for the PowerShell wrapper. The CMD drive prefix depends on the agent's root.
      */
     public String getStartCommandPrefix() {
         return startCommandPrefix;

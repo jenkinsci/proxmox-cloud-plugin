@@ -4,6 +4,9 @@ import hudson.plugins.sshslaves.SSHLauncher;
 import org.jenkinsci.plugins.proxmox.config.JavaDistribution;
 import org.jenkinsci.plugins.proxmox.config.WindowsLoginShell;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 
@@ -31,14 +34,14 @@ class ProxmoxLauncherTest {
     @Test
     void jvmOptionsAreForwarded() {
         SSHLauncher d = delegate();
-        launcher("java", "-Xmx512m -Dfoo=bar", JavaDistribution.NONE).configureDelegate(d);
+        launcher("java", "-Xmx512m -Dfoo=bar", JavaDistribution.NONE).configureDelegate(d, "/home/jenkins");
         assertEquals("-Xmx512m -Dfoo=bar", d.getJvmOptions());
     }
 
     @Test
     void blankJvmOptionsAreNotForwarded() {
         SSHLauncher d = delegate();
-        launcher("java", "   ", JavaDistribution.NONE).configureDelegate(d);
+        launcher("java", "   ", JavaDistribution.NONE).configureDelegate(d, "/home/jenkins");
         assertEquals("", d.getJvmOptions()); // SSHLauncher default when unset
     }
 
@@ -46,7 +49,7 @@ class ProxmoxLauncherTest {
     void jvmOptionsForwardedEvenWhenJdkAutoInstalled() {
         // JVM options configure the remoting JVM regardless of how java got onto the agent.
         SSHLauncher d = delegate();
-        launcher("java", "-Xmx1g", JavaDistribution.OPENJDK).configureDelegate(d);
+        launcher("java", "-Xmx1g", JavaDistribution.OPENJDK).configureDelegate(d, "/home/jenkins");
         assertEquals("-Xmx1g", d.getJvmOptions());
     }
 
@@ -54,7 +57,7 @@ class ProxmoxLauncherTest {
     @SuppressWarnings("deprecation") // getJavaPath() is deprecated but is the only read accessor
     void customJavaPathForwardedWhenJdkNotAutoInstalled() {
         SSHLauncher d = delegate();
-        launcher("/opt/jdk/bin/java", "", JavaDistribution.NONE).configureDelegate(d);
+        launcher("/opt/jdk/bin/java", "", JavaDistribution.NONE).configureDelegate(d, "/home/jenkins");
         assertEquals("/opt/jdk/bin/java", d.getJavaPath());
     }
 
@@ -64,7 +67,7 @@ class ProxmoxLauncherTest {
         // The constructor normalises blank -> "java"; the default "java" must NOT pin the delegate,
         // so SSHLauncher keeps its own (richer) java auto-detection instead of "java" on the PATH.
         SSHLauncher d = delegate();
-        launcher("java", "", JavaDistribution.NONE).configureDelegate(d);
+        launcher("java", "", JavaDistribution.NONE).configureDelegate(d, "/home/jenkins");
         assertEquals("", d.getJavaPath());
     }
 
@@ -74,7 +77,7 @@ class ProxmoxLauncherTest {
         // Java Path applies only when Java Distribution is NONE (per the field help): an auto-installed
         // JDK lands on the PATH, so a custom path must not override the freshly installed java.
         SSHLauncher d = delegate();
-        launcher("/opt/jdk/bin/java", "", JavaDistribution.OPENJDK).configureDelegate(d);
+        launcher("/opt/jdk/bin/java", "", JavaDistribution.OPENJDK).configureDelegate(d, "/home/jenkins");
         assertEquals("", d.getJavaPath());
     }
 
@@ -84,17 +87,40 @@ class ProxmoxLauncherTest {
         ProxmoxLauncher launcher = new ProxmoxLauncher("ssh-cred", "java", "", 60, null,
                 JavaDistribution.NONE, 21, WindowsLoginShell.POWERSHELL);
         SSHLauncher d = launcher.createDelegate("10.0.0.5");
-        launcher.configureDelegate(d);
+        launcher.configureDelegate(d, "D:\\Jenkins Agent");
         assertInstanceOf(PowerShellEnvironmentSSHLauncher.class, d);
         assertEquals("cmd /c '", d.getPrefixStartSlaveCmd());
         assertEquals("'", d.getSuffixStartSlaveCmd());
     }
 
-    @Test
-    void explicitCmdUsesDefaultSshLauncher() {
+    @ParameterizedTest
+    @ValueSource(strings = {"D:\\", "D:\\Jenkins Agent", "c:/jenkins"})
+    void explicitCmdSwitchesToConfiguredDrive(String root) throws Exception {
         ProxmoxLauncher launcher = new ProxmoxLauncher("ssh-cred", "java", "", 60, null,
                 JavaDistribution.NONE, 21, WindowsLoginShell.CMD);
-        assertEquals(SSHLauncher.class, launcher.createDelegate("10.0.0.5").getClass());
+        launcher.setSshConnectionFactory((host, port) -> { throw new AssertionError("explicit shell must not probe"); });
+        launcher.resolveLoginShell("10.0.0.5", System.out);
+        SSHLauncher d = launcher.createDelegate("10.0.0.5");
+
+        launcher.configureDelegate(d, root);
+
+        assertEquals(SSHLauncher.class, d.getClass());
+        assertEquals("cd /d " + root.substring(0, 2) + "\\ && ", d.getPrefixStartSlaveCmd());
+        assertEquals(" -workDir . -jar-cache remoting/jarCache", d.getSuffixStartSlaveCmd());
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"jenkins", "D:jenkins", "\\\\host\\share", "?:\\jenkins"})
+    void explicitCmdWithoutAbsoluteDrivePathUsesDefaultCommand(String root) {
+        ProxmoxLauncher launcher = new ProxmoxLauncher("ssh-cred", "java", "", 60, null,
+                JavaDistribution.NONE, 21, WindowsLoginShell.CMD);
+        SSHLauncher d = launcher.createDelegate("10.0.0.5");
+
+        launcher.configureDelegate(d, root);
+
+        assertEquals("", d.getPrefixStartSlaveCmd());
+        assertEquals("", d.getSuffixStartSlaveCmd());
     }
 
     @Test
@@ -102,7 +128,7 @@ class ProxmoxLauncherTest {
         // Linux agents pass a null shell -> no wrapper, leaving SSHLauncher's defaults.
         ProxmoxLauncher launcher = launcher("java", "", JavaDistribution.NONE);
         SSHLauncher d = launcher.createDelegate("10.0.0.5");
-        launcher.configureDelegate(d);
+        launcher.configureDelegate(d, "D:\\Jenkins Agent");
         assertEquals(SSHLauncher.class, d.getClass());
         assertEquals("", d.getPrefixStartSlaveCmd()); // fixNull default when unset
         assertEquals("", d.getSuffixStartSlaveCmd());

@@ -17,6 +17,9 @@ import org.jenkinsci.plugins.proxmox.config.WindowsLoginShell;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
@@ -34,6 +37,7 @@ import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMoc
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -545,20 +549,13 @@ class ProxmoxLauncherSshTest {
         };
     }
 
-    @Test
-    void detectReturnsCmdWhenProbeTokenOnStdout() throws Exception {
-        // cmd.exe / PowerShell 7 run `echo probe && echo <token>`, so the token lands on stdout.
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = "unrelated stdout")
+    void detectReturnsPowershellWhenTokenAbsent(String stdout) throws Exception {
         registerPasswordCredential();
         ProxmoxLauncher launcher = launcherAuto();
-        launcher.setSshConnectionFactory(execFactory("probe\n" + ProxmoxLauncher.SHELL_PROBE_TOKEN + "\n", "", 0));
-        assertEquals(WindowsLoginShell.CMD, launcher.detectWindowsShell("1.2.3.4", nullLog()));
-    }
-
-    @Test
-    void detectReturnsPowershellWhenTokenAbsent() throws Exception {
-        registerPasswordCredential();
-        ProxmoxLauncher launcher = launcherAuto();
-        launcher.setSshConnectionFactory(execFactory("", "some error", 1));
+        launcher.setSshConnectionFactory(execFactory(stdout, "some error", 1));
         assertEquals(WindowsLoginShell.POWERSHELL, launcher.detectWindowsShell("1.2.3.4", nullLog()));
     }
 
@@ -569,28 +566,29 @@ class ProxmoxLauncherSshTest {
         registerPasswordCredential();
         ProxmoxLauncher launcher = launcherAuto();
         launcher.setSshConnectionFactory(execFactory("",
-                "The token '&&' is not a valid statement separator... + echo " + ProxmoxLauncher.SHELL_PROBE_TOKEN, 1));
+                "The token '&&' is not a valid statement separator... + echo "
+                        + ProxmoxLauncher.SHELL_PROBE_TOKEN + ":%ComSpec%", 1));
         assertEquals(WindowsLoginShell.POWERSHELL, launcher.detectWindowsShell("1.2.3.4", nullLog()));
     }
 
     @Test
-    void detectFallsBackToCmdOnIoException() throws Exception {
+    void detectUsesDefaultCommandOnIoException() throws Exception {
         registerPasswordCredential();
         ProxmoxLauncher launcher = launcherAuto();
         launcher.setSshConnectionFactory((host, port) -> { throw new java.io.IOException("connect refused"); });
-        assertEquals(WindowsLoginShell.CMD, launcher.detectWindowsShell("1.2.3.4", nullLog()));
+        assertNull(launcher.detectWindowsShell("1.2.3.4", nullLog()));
     }
 
     @Test
-    void detectFallsBackToCmdWhenCredentialMissing() throws Exception {
+    void detectUsesDefaultCommandWhenCredentialMissing() throws Exception {
         ProxmoxLauncher launcher = new ProxmoxLauncher("missing-cred", "java", "", 1, null,
                 JavaDistribution.NONE, 21, WindowsLoginShell.AUTO);
-        assertEquals(WindowsLoginShell.CMD, launcher.detectWindowsShell("1.2.3.4", nullLog()));
+        assertNull(launcher.detectWindowsShell("1.2.3.4", nullLog()));
     }
 
     @Test
     void detectBoundsAndForceClosesAHangingProbe() throws Exception {
-        // A stuck probe must not hang the launch: it is force-closed past the bound and falls back to CMD.
+        // A stuck probe must not hang the launch: it is force-closed past the bound and uses the default command.
         registerPasswordCredential();
         ProxmoxLauncher launcher = launcherAuto();
         java.util.concurrent.atomic.AtomicInteger closes = new java.util.concurrent.atomic.AtomicInteger();
@@ -604,7 +602,7 @@ class ProxmoxLauncherSshTest {
             @Override public void close() { closes.incrementAndGet(); }
         });
         long start = System.currentTimeMillis();
-        assertEquals(WindowsLoginShell.CMD, launcher.detectWindowsShell("1.2.3.4", nullLog()));
+        assertNull(launcher.detectWindowsShell("1.2.3.4", nullLog()));
         assertTrue(System.currentTimeMillis() - start < 8_000, "detection must not hang on a stuck probe");
         assertTrue(closes.get() >= 1, "a timed-out probe must force-close the connection");
     }
@@ -616,7 +614,7 @@ class ProxmoxLauncherSshTest {
                 JavaDistribution.NONE, 21, null);
         launcher.resolveLoginShell("1.2.3.4", nullLog());
         SSHLauncher d = new SSHLauncher("1.2.3.4", 22, "ssh-cred");
-        launcher.configureDelegate(d);
+        launcher.configureDelegate(d, "D:\\Jenkins Agent");
         assertEquals("", d.getPrefixStartSlaveCmd());
         assertEquals("", d.getSuffixStartSlaveCmd());
     }
@@ -629,7 +627,7 @@ class ProxmoxLauncherSshTest {
         launcher.setSshConnectionFactory((host, port) -> { throw new AssertionError("explicit shell must not probe"); });
         launcher.resolveLoginShell("1.2.3.4", nullLog());
         SSHLauncher d = new SSHLauncher("1.2.3.4", 22, "ssh-cred");
-        launcher.configureDelegate(d);
+        launcher.configureDelegate(d, "D:\\Jenkins Agent");
         assertEquals("cmd /c '", d.getPrefixStartSlaveCmd());
         assertEquals("'", d.getSuffixStartSlaveCmd());
     }
@@ -640,23 +638,46 @@ class ProxmoxLauncherSshTest {
         // environment correctly and wraps the agent start command.
         registerPasswordCredential();
         ProxmoxLauncher launcher = launcherAuto();
-        launcher.setSshConnectionFactory(execFactory("", "parse error + echo " + ProxmoxLauncher.SHELL_PROBE_TOKEN, 1));
+        launcher.setSshConnectionFactory(execFactory("",
+                "parse error + echo " + ProxmoxLauncher.SHELL_PROBE_TOKEN + ":%ComSpec%", 1));
         launcher.resolveLoginShell("1.2.3.4", nullLog());
         SSHLauncher d = launcher.createDelegate("1.2.3.4");
-        launcher.configureDelegate(d);
+        launcher.configureDelegate(d, "D:\\Jenkins Agent");
         assertInstanceOf(PowerShellEnvironmentSSHLauncher.class, d);
         assertEquals("cmd /c '", d.getPrefixStartSlaveCmd());
         assertEquals("'", d.getSuffixStartSlaveCmd());
     }
 
-    @Test
-    void resolveLoginShellAutoThenUsesDefaultDelegateWhenAndAndAccepted() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"D:\\", "D:\\Jenkins Agent"})
+    void autoDetectSwitchesDriveWhenCmdExpandsComSpec(String root) throws Exception {
         registerPasswordCredential();
         ProxmoxLauncher launcher = launcherAuto();
         launcher.setSshConnectionFactory(execFactory(
-                "probe\n" + ProxmoxLauncher.SHELL_PROBE_TOKEN + "\n", "", 0));
+                "probe\r\n" + ProxmoxLauncher.SHELL_PROBE_TOKEN + ":C:\\Windows\\System32\\cmd.exe\r\n", "", 0));
         launcher.resolveLoginShell("1.2.3.4", nullLog());
 
-        assertEquals(SSHLauncher.class, launcher.createDelegate("1.2.3.4").getClass());
+        SSHLauncher d = launcher.createDelegate("1.2.3.4");
+        launcher.configureDelegate(d, root);
+
+        assertEquals(SSHLauncher.class, d.getClass());
+        assertEquals("cd /d D:\\ && ", d.getPrefixStartSlaveCmd());
+        assertEquals(" -workDir . -jar-cache remoting/jarCache", d.getSuffixStartSlaveCmd());
+    }
+
+    @Test
+    void autoDetectLeavesPowerShell7CommandUnwrapped() throws Exception {
+        registerPasswordCredential();
+        ProxmoxLauncher launcher = launcherAuto();
+        launcher.setSshConnectionFactory(execFactory(
+                "probe\r\n" + ProxmoxLauncher.SHELL_PROBE_TOKEN + ":%ComSpec%\r\n", "", 0));
+        launcher.resolveLoginShell("1.2.3.4", nullLog());
+
+        SSHLauncher d = launcher.createDelegate("1.2.3.4");
+        launcher.configureDelegate(d, "D:\\Jenkins Agent");
+
+        assertEquals(SSHLauncher.class, d.getClass());
+        assertEquals("", d.getPrefixStartSlaveCmd());
+        assertEquals("", d.getSuffixStartSlaveCmd());
     }
 }

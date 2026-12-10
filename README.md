@@ -441,13 +441,13 @@ templates.
 Jenkins starts the agent with `cd "<dir>" && java ...`. `&&` is valid in `cmd.exe` and in
 PowerShell 7+ (`pwsh`), but Windows PowerShell 5.x rejects it (`The token '&&' is not a valid
 statement separator in this version`) and the agent never starts. **Login Shell** controls how the
-command is quoted:
+command is prepared:
 
-- **Auto-detect (recommended)**: the default. At launch the plugin runs a one-shot probe over SSH to
-  check whether the agent's shell accepts `&&`, and wraps the command only if it does not. This
-  handles cmd.exe, Windows PowerShell 5.x, and PowerShell 7 automatically, so you normally never
-  need to touch this field. The options below are manual overrides.
-- **Command Prompt (cmd.exe)**: no wrapping. The OpenSSH default when no `DefaultShell` is set.
+- **Auto-detect (recommended)**: probes the agent at launch. It applies the Command Prompt drive
+  switch for cmd.exe, wraps the command for Windows PowerShell 5.x, and uses the standard SSH
+  launch command for PowerShell 7. The options below are manual overrides.
+- **Command Prompt (cmd.exe)**: the OpenSSH default when no `DefaultShell` is set. For an absolute
+  drive-letter Remote FS Root, switches to its drive before entering the directory.
 - **PowerShell**: wraps the command as `cmd /c '<command>'` so it is passed to cmd as a literal
   string (where `&&` is valid). Needed for Windows PowerShell 5.x and also works for PowerShell 7.
 
