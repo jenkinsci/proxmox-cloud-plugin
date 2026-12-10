@@ -122,6 +122,7 @@ public class ProxmoxLauncher extends ComputerLauncher {
         if (!(computer instanceof ProxmoxComputer proxmoxComputer)) {
             throw new IOException("Expected ProxmoxComputer but got " + computer.getClass().getName());
         }
+        proxmoxComputer.setLaunchDeferral(null);
         ProxmoxAgent agent = proxmoxComputer.getNode();
         if (agent == null) {
             throw new IOException("Agent node is null");
@@ -144,6 +145,9 @@ public class ProxmoxLauncher extends ComputerLauncher {
             configureDelegate(delegate);
             delegate.launch(computer, listener);
         } catch (IOException | InterruptedException | RuntimeException e) {
+            if (e instanceof MissingCloudException) {
+                proxmoxComputer.setLaunchDeferral(ProxmoxComputer.LaunchDeferral.MISSING_CLOUD);
+            }
             recordLaunchFailure(agent, e);
             throw e;
         }
@@ -669,7 +673,7 @@ public class ProxmoxLauncher extends ComputerLauncher {
         log.println("[Proxmox] Querying guest agent for IP address...");
         ProxmoxCloud cloud = agent.getCloud();
         if (cloud == null) {
-            throw new ProxmoxException("Cloud " + agent.getCloudName() + " not found");
+            throw new MissingCloudException(agent.getCloudName());
         }
 
         ProxmoxClient client = cloud.getClient();
@@ -708,6 +712,12 @@ public class ProxmoxLauncher extends ComputerLauncher {
 
         throw new ProxmoxException("No IP for VM " + agent.getVmId()
                 + " within " + startupWaitSeconds + "s");
+    }
+
+    private static final class MissingCloudException extends ProxmoxException {
+        private MissingCloudException(String cloudName) {
+            super("Cloud " + cloudName + " not found");
+        }
     }
 
     /**
