@@ -5,14 +5,8 @@ Behaviour.specify("input.proxmox-source-tags", "proxmox-source-tags", 0, functio
     const rule = mode.closest(".jenkins-form-item");
     const item = input.closest(".jenkins-form-item");
     const feedback = item.querySelector(".validation-error-area");
-    const help = item.querySelector(".proxmox-tag-help");
-    const meaning = rule.querySelector(".proxmox-match-help");
-    const id = "proxmox-tags-" + Math.random().toString(36).slice(2);
-    help.id = id + "-help";
-    feedback.id = id + "-status";
-    meaning.id = id + "-mode";
-    input.setAttribute("aria-describedby", help.id + " " + feedback.id);
-    mode.setAttribute("aria-describedby", meaning.id);
+    feedback.id = "proxmox-tags-status-" + Math.random().toString(36).slice(2);
+    input.setAttribute("aria-describedby", feedback.id);
     feedback.setAttribute("aria-live", "polite");
     const dependencies = ["node", "templateLocation", "selectedTargetNodes", "templateTagMatchMode",
         "../apiUrl", "../credentialsId", "../ignoreSslErrors"];
@@ -21,8 +15,6 @@ Behaviour.specify("input.proxmox-source-tags", "proxmox-source-tags", 0, functio
         const current = ++generation;
         const tags = input.value.split(";").map(tag => tag.trim().toLowerCase());
         rule.hidden = new Set(tags.filter(Boolean)).size < 2;
-        meaning.textContent = mode.value === "ANY" ? "Each source template needs at least one listed tag."
-            : "Each source template must carry every listed tag.";
         let error = "";
         if (!input.value.trim()) error = "Enter at least one source template tag.";
         else if (tags.includes("") && !(editing && !tags[tags.length - 1] && tags.slice(0, -1).every(Boolean))) {

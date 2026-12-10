@@ -105,11 +105,6 @@
                 </j:when>
                 <j:otherwise>
                     <f:textbox clazz="proxmox-source-tags" spellcheck="false"/>
-                    <div class="jenkins-form-description proxmox-tag-help">
-                        Separate tags with semicolons, for example <code>ubuntu;docker</code>.
-                        To remove a tag, delete it and its separator. Tags match exactly, ignoring case.
-                        To set tags on the new agent VM, use Advanced → Proxmox Resources → Replace VM tags.
-                    </div>
                 </j:otherwise>
             </j:choose>
         </f:entry>
@@ -121,7 +116,6 @@
                     </j:when>
                     <j:otherwise>
                         <f:enum>${it.displayName}</f:enum>
-                        <div class="jenkins-form-description proxmox-match-help">Each source template must carry every listed tag.</div>
                     </j:otherwise>
                 </j:choose>
             </f:entry>
