@@ -18,7 +18,6 @@ import jenkins.model.Jenkins;
 import org.jenkinsci.Symbol;
 import org.jenkinsci.plugins.cloudstats.CloudStatistics;
 import org.jenkinsci.plugins.cloudstats.ProvisioningActivity;
-import org.jenkinsci.plugins.cloudstats.TrackedPlannedNode;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxAuthenticationException;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxAuthorizationException;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
@@ -45,7 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Future;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntUnaryOperator;
 import java.util.logging.Level;
@@ -78,9 +77,11 @@ public class ProxmoxCloud extends Cloud {
     private List<ProxmoxTemplate> templates = new ArrayList<>();
 
     private transient volatile ProxmoxClient client;
-    private transient volatile Object provisionLock;
-    private transient volatile Set<Integer> reservedVmIds;
-    private transient volatile Map<PlacementKey, Integer> inFlightPlacements;
+
+    static final class Placement {
+        final Set<Integer> reservedVmIds = new HashSet<>();
+        final Map<PlacementKey, Integer> inFlight = new HashMap<>();
+    }
 
     private record PlacementKey(String templateName, String targetNode) {
     }
@@ -109,50 +110,12 @@ public class ProxmoxCloud extends Cloud {
         return this;
     }
 
-    private Object getProvisionLock() {
-        Object lock = provisionLock;
-        if (lock == null) {
-            synchronized (this) {
-                lock = provisionLock;
-                if (lock == null) {
-                    lock = new Object();
-                    provisionLock = lock;
-                }
-            }
-        }
-        return lock;
-    }
-
-    private Set<Integer> getReservedVmIds() {
-        Set<Integer> reserved = reservedVmIds;
-        if (reserved == null) {
-            synchronized (this) {
-                reserved = reservedVmIds;
-                if (reserved == null) {
-                    reserved = new HashSet<>();
-                    reservedVmIds = reserved;
-                }
-            }
-        }
-        return reserved;
-    }
-
-    private Map<PlacementKey, Integer> getInFlightPlacements() {
-        Map<PlacementKey, Integer> placements = inFlightPlacements;
-        if (placements == null) {
-            synchronized (this) {
-                placements = inFlightPlacements;
-                if (placements == null) {
-                    placements = new HashMap<>();
-                    inFlightPlacements = placements;
-                }
-            }
-        }
-        return placements;
+    private ProxmoxProvisioning provisioning() {
+        return ProxmoxProvisioning.forCloud(name);
     }
 
     /**
-     * Atomically reserve a free VM id for an imminent clone. {@link #getProvisionLock()} is held only
+     * Atomically reserve a free VM id for an imminent clone. The placement lock is held only
      * for the (fast) id lookup, not the clone/start, so concurrent provisions pick distinct ids yet
      * run their clones in parallel and the cloud fills its cap in roughly one provision time. The
      * reserved set also covers ids that are about to be cloned but whose VM does not exist yet, which
@@ -160,17 +123,17 @@ public class ProxmoxCloud extends Cloud {
      */
     int reserveVmId() {
         ProxmoxClient apiClient = getClient();
-        synchronized (getProvisionLock()) {
-            return reserveVmIdLocked(apiClient);
+        Placement placement = provisioning().placement;
+        synchronized (placement) {
+            return reserveVmIdLocked(apiClient, placement);
         }
     }
 
-    private int reserveVmIdLocked(ProxmoxClient apiClient) {
-        Set<Integer> reserved = getReservedVmIds();
+    private int reserveVmIdLocked(ProxmoxClient apiClient, Placement placement) {
         int floor = startVmId;
         for (int attempt = 0; attempt < 1000; attempt++) {
             int id = apiClient.getNextVmId(floor);
-            if (reserved.add(id)) {
+            if (placement.reservedVmIds.add(id)) {
                 return id;
             }
             floor = id + 1;
@@ -181,23 +144,24 @@ public class ProxmoxCloud extends Cloud {
     ProvisioningReservation reserveProvision(ProxmoxTemplate template, TaskListener listener) {
         List<ProxmoxTemplate.ProvisioningCandidate> candidates =
                 template.resolveProvisioningCandidates(getClient(), listener.getLogger());
-        synchronized (getProvisionLock()) {
-            int vmId = reserveVmIdLocked(getClient());
+        Placement placement = provisioning().placement;
+        synchronized (placement) {
+            int vmId = reserveVmIdLocked(getClient(), placement);
             try {
                 Map<String, Integer> active = template.getActiveAgentCountsByNode(this);
                 Map<String, Integer> inFlight = new HashMap<>();
                 for (ProxmoxTemplate.ProvisioningCandidate candidate : candidates) {
                     PlacementKey key = new PlacementKey(template.getName(), candidate.targetNode());
-                    inFlight.put(candidate.targetNode(), getInFlightPlacements().getOrDefault(key, 0));
+                    inFlight.put(candidate.targetNode(), placement.inFlight.getOrDefault(key, 0));
                 }
                 ProxmoxTemplate.ProvisioningCandidate selected = selectCandidate(
                         candidates, active, inFlight,
                         bound -> ThreadLocalRandom.current().nextInt(bound));
                 PlacementKey key = new PlacementKey(template.getName(), selected.targetNode());
-                getInFlightPlacements().merge(key, 1, Integer::sum);
+                placement.inFlight.merge(key, 1, Integer::sum);
                 return new ProvisioningReservation(vmId, selected);
             } catch (RuntimeException e) {
-                getReservedVmIds().remove(vmId);
+                placement.reservedVmIds.remove(vmId);
                 throw e;
             }
         }
@@ -228,154 +192,111 @@ public class ProxmoxCloud extends Cloud {
     }
 
     void releaseProvision(ProvisioningReservation reservation, ProxmoxTemplate template) {
-        synchronized (getProvisionLock()) {
-            getReservedVmIds().remove(reservation.vmId());
+        Placement placement = provisioning().placement;
+        synchronized (placement) {
+            placement.reservedVmIds.remove(reservation.vmId());
             PlacementKey key = new PlacementKey(template.getName(), reservation.candidate().targetNode());
-            Map<PlacementKey, Integer> placements = getInFlightPlacements();
-            int remaining = placements.getOrDefault(key, 0) - 1;
-            if (remaining <= 0) {
-                placements.remove(key);
-            } else {
-                placements.put(key, remaining);
-            }
+            placement.inFlight.computeIfPresent(key, (ignored, count) -> count == 1 ? null : count - 1);
         }
     }
 
     void releaseVmId(int vmId) {
-        Set<Integer> reserved = reservedVmIds;
-        if (reserved != null) {
-            synchronized (getProvisionLock()) {
-                reserved.remove(vmId);
-            }
+        Placement placement = provisioning().placement;
+        synchronized (placement) {
+            placement.reservedVmIds.remove(vmId);
         }
     }
 
-    /**
-     * Whether a VM id is reserved by an in-flight provision (cloned or about to be cloned, but not
-     * yet a registered node). Lets orphan cleanup skip a VM that is mid-provision: between clone and
-     * start it is stopped and has no node, so it would otherwise look leaked and be destroyed out
-     * from under the provisioning thread. Reads under the provision lock, matching reserve/release.
-     */
+    /** Protect clones during placement and through the handoff from a finished worker to Jenkins. */
     boolean isVmIdReserved(int vmId) {
-        Set<Integer> reserved = reservedVmIds;
-        if (reserved == null) {
-            return false;
+        ProxmoxProvisioning state = provisioning();
+        synchronized (state.placement) {
+            if (state.placement.reservedVmIds.contains(vmId)) return true;
         }
-        synchronized (getProvisionLock()) {
-            return reserved.contains(vmId);
-        }
+        return state.isPending(vmId);
     }
 
     @Override
     public Collection<NodeProvisioner.PlannedNode> provision(CloudState state, int excessWorkload) {
-        Label label = state.getLabel();
-        List<NodeProvisioner.PlannedNode> planned = new ArrayList<>();
-
-        for (ProxmoxTemplate template : templates) {
-            if (excessWorkload <= 0) break;
-            if (!template.matches(label)) continue;
-
-            int currentCount = template.getNumActiveAgents(this);
-            int templateCap = template.getInstanceCap();
-            int available = (templateCap > 0) ? templateCap - currentCount : Integer.MAX_VALUE;
-
-            if (instanceCap > 0) {
-                int totalCount = getRunningAgentCount();
-                available = Math.min(available, instanceCap - totalCount);
-            }
-
-            int toProvision = Math.min(excessWorkload, available);
-            for (int i = 0; i < toProvision; i++) {
-                ProxmoxTemplate t = template;
-                // Mint the cloud-stats activity id up front so the same instance is carried by the
-                // planned node and stored on the agent the future returns; cloud-stats' own
-                // CloudProvisioningListener opens the PROVISIONING phase when this TrackedPlannedNode
-                // is returned, and marks it failed if the future completes exceptionally.
-                ProvisioningActivity.Id activityId = new ProvisioningActivity.Id(name, t.getName());
-                // Each clone reserves its own id under a short lock, then clones/starts outside it, so
-                // multiple agents come up concurrently up to the cap rather than strictly serially.
-                Future<Node> future = Computer.threadPoolForRemoting.submit(() -> {
-                    ProvisioningReservation reservation = reserveProvision(t, TaskListener.NULL);
-                    try {
-                        return t.provision(this, TaskListener.NULL, reservation.vmId(), activityId,
-                                reservation.candidate());
-                    } finally {
-                        releaseProvision(reservation, t);
-                    }
-                });
-                planned.add(new TrackedPlannedNode(activityId, template.getNumExecutors(), future));
-                excessWorkload -= template.getNumExecutors();
+        var plans = provisioning().plan(this, state.getLabel(), excessWorkload);
+        List<NodeProvisioner.PlannedNode> submitted = new ArrayList<>();
+        for (var plan : plans) {
+            try {
+                plan.submit(provisioningExecutor());
+                submitted.add(plan);
+            } catch (RuntimeException e) {
+                // Jenkins must still receive and finalize any plans that were already accepted.
+                plan.spent();
+                LOGGER.log(Level.WARNING, "Could not submit agent provision for cloud " + name, e);
             }
         }
+        return submitted;
+    }
 
-        return planned;
+    Executor provisioningExecutor() {
+        return Computer.threadPoolForRemoting;
     }
 
     /**
-     * Provision up to {@code count} warm-pool agents of {@code template}, registering each as a node.
-     * Mirrors {@link #provision}'s cap math and concurrent clone path but adds the nodes itself (it is
-     * not driven by the NodeProvisioner), bounded by the template and cloud instance caps. Awaits each
-     * clone before returning so the new agents are counted on the next minimum check, which avoids
-     * cross-tick over-provisioning; it is meant to run on {@link ProxmoxMinimumInstances}' single
-     * background thread, where blocking is fine. Returns the number of agents actually added.
+     * Top up to a total number of warm VMs, including outstanding launches. The caller runs on
+     * the minimum-instance worker, so it can wait for the parallel clones and register them here.
      */
-    int provisionForMinimum(ProxmoxTemplate template, int count) {
-        int currentCount = template.getNumActiveAgents(this);
-        int templateCap = template.getInstanceCap();
-        int available = (templateCap > 0) ? templateCap - currentCount : Integer.MAX_VALUE;
-        if (instanceCap > 0) {
-            available = Math.min(available, instanceCap - getRunningAgentCount());
-        }
-        int toProvision = Math.min(count, available);
-        if (toProvision <= 0) {
-            return 0;
-        }
-
-        // The warm pool is not driven by the NodeProvisioner, so cloud-stats' CloudProvisioningListener
-        // never sees these agents. Open each activity ourselves with onStarted (and close it with
-        // onFailure on a failed clone); the launch/operate/complete phases are still tracked
-        // automatically once the node is added, via cloud-stats' Computer/Node listeners.
-        List<Future<Node>> futures = new ArrayList<>();
-        List<ProvisioningActivity.Id> activityIds = new ArrayList<>();
-        for (int i = 0; i < toProvision; i++) {
-            ProvisioningActivity.Id activityId = new ProvisioningActivity.Id(name, template.getName());
-            CloudStatistics.ProvisioningListener.get().onStarted(activityId);
-            activityIds.add(activityId);
-            futures.add(Computer.threadPoolForRemoting.submit(() -> {
-                ProvisioningReservation reservation = reserveProvision(template, TaskListener.NULL);
-                try {
-                    return template.provision(this, TaskListener.NULL, reservation.vmId(), activityId,
-                            reservation.candidate());
-                } finally {
-                    releaseProvision(reservation, template);
-                }
-            }));
-        }
-
-        Jenkins jenkins = Jenkins.get();
-        int added = 0;
-        for (int i = 0; i < futures.size(); i++) {
-            ProvisioningActivity.Id activityId = activityIds.get(i);
+    int provisionForMinimum(ProxmoxTemplate template, int target) {
+        var plans = provisioning().planMinimum(this, template, target);
+        List<ProxmoxProvisioning.Plan> submitted = new ArrayList<>();
+        for (var plan : plans) {
             try {
-                Node node = futures.get(i).get();
-                // Renames the activity from the template name to the agent name (cloud-stats'
-                // CloudProvisioningListener does this on the NodeProvisioner path; manual paths
-                // must call it themselves or the Cloud Statistics page shows only template names).
-                CloudStatistics.ProvisioningListener.get().onComplete(activityId, node);
-                jenkins.addNode(node);
-                added++;
-            } catch (Exception e) {
-                CloudStatistics.ProvisioningListener.get().onFailure(activityId, e);
-                LOGGER.log(Level.WARNING, "Warm-pool provision failed for template "
-                        + template.getName() + " in cloud " + name, e);
+                CloudStatistics.ProvisioningListener.get().onStarted(plan.getId());
+                plan.submit(provisioningExecutor());
+                submitted.add(plan);
+            } catch (RuntimeException e) {
+                plan.spent();
+                warmPoolFailure(plan.getId(), e);
             }
         }
+
+        int added = 0;
+        boolean interrupted = false;
+        for (var plan : submitted) {
+            try {
+                if (interrupted) plan.future.cancel(true);
+                Node node = plan.future.get();
+                // Direct registrations bypass the NodeProvisioner cloud-stats listener.
+                CloudStatistics.ProvisioningListener.get().onComplete(plan.getId(), node);
+                Jenkins.get().addNode(node);
+                added++;
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    plan.future.cancel(true);
+                    interrupted = true;
+                }
+                warmPoolFailure(plan.getId(), e);
+            } finally {
+                plan.spent();
+            }
+        }
+        // Cloud Statistics writes to an interruptible file channel when reporting failures.
+        if (interrupted) Thread.currentThread().interrupt();
         return added;
+    }
+
+    private void warmPoolFailure(ProvisioningActivity.Id id, Exception failure) {
+        try {
+            CloudStatistics.ProvisioningListener.get().onFailure(id, failure);
+        } catch (RuntimeException listenerFailure) {
+            // A reporting failure must not strand the other reservations in this batch.
+            failure.addSuppressed(listenerFailure);
+        }
+        LOGGER.log(Level.WARNING, "Warm-pool provision failed for template "
+                + id.getTemplateName() + " in cloud " + name, failure);
     }
 
     @Override
     public boolean canProvision(CloudState state) {
         Label label = state.getLabel();
+        // Keep the original label's provisioner running even if a refresh changed the templates.
+        // Only provision() can reserve slots, and it always checks the current labels and caps.
+        if (label != null && provisioning().hasPendingLaunch(label)) return true;
         if (instanceCap > 0 && getRunningAgentCount() >= instanceCap) {
             return false;
         }
@@ -428,18 +349,11 @@ public class ProxmoxCloud extends Cloud {
 
         // Manual provisioning also bypasses the NodeProvisioner, so open/close the cloud-stats
         // activity ourselves like the warm pool does.
-        ProvisioningActivity.Id activityId = new ProvisioningActivity.Id(name, t.getName());
-        CloudStatistics.ProvisioningListener.get().onStarted(activityId);
+        ProxmoxProvisioning state = provisioning();
+        ProvisioningActivity.Id activityId = state.reserveManual(this, t);
         try {
-            ProxmoxAgent agent;
-            ProvisioningReservation reservation = reserveProvision(t, TaskListener.NULL);
-            try {
-                agent = t.provision(this, TaskListener.NULL, reservation.vmId(), activityId,
-                        reservation.candidate());
-            } finally {
-                releaseProvision(reservation, t);
-            }
-            // Rename the activity from the template name to the agent name (see provisionForMinimum).
+            CloudStatistics.ProvisioningListener.get().onStarted(activityId);
+            ProxmoxAgent agent = state.provision(this, t, activityId);
             CloudStatistics.ProvisioningListener.get().onComplete(activityId, agent);
             jenkins.addNode(agent);
             return new HttpRedirect("/computer/" + agent.getNodeName());
@@ -448,6 +362,8 @@ public class ProxmoxCloud extends Cloud {
             LOGGER.log(Level.SEVERE, "Failed to provision from template: " + template, e);
             throw HttpResponses.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
                     "Provisioning failed: " + e.getMessage());
+        } finally {
+            state.release(activityId);
         }
     }
 

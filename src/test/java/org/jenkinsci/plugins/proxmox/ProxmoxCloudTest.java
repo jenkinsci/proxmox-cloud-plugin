@@ -30,6 +30,7 @@ import org.jenkinsci.plugins.cloudstats.TrackedPlannedNode;
 import org.jenkinsci.plugins.proxmox.config.CloneStrategy;
 import org.jenkinsci.plugins.proxmox.config.JavaDistribution;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxCloudConfigSync;
+import org.jenkinsci.plugins.proxmox.config.ProxmoxConfigLoader;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxTokenCredentialsImpl;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxException;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
@@ -48,7 +49,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Collection;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -282,6 +283,29 @@ class ProxmoxCloudTest {
     }
 
     @Test
+    void reserveProvisionReleasesVmIdIfPlacementFails() {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        stubFor(get(urlEqualTo("/api2/json/cluster/nextid")).willReturn(okJson("{\"data\":\"515\"}")));
+        var broken = new ProxmoxTemplate("worker", "pve1", 9000, "linux", 1) {
+            @Override Map<String, Integer> getActiveAgentCountsByNode(ProxmoxCloud owner) {
+                assertTrue(owner.isVmIdReserved(515));
+                throw new IllegalStateException("Placement failed");
+            }
+        };
+        assertThrows(IllegalStateException.class,
+                () -> cloud.reserveProvision(broken, hudson.model.TaskListener.NULL));
+        assertFalse(cloud.isVmIdReserved(515));
+
+        var template = new ProxmoxTemplate("worker", "pve1", 9000, "linux", 1);
+        var retry = cloud.reserveProvision(template, hudson.model.TaskListener.NULL);
+        try {
+            assertEquals(515, retry.vmId());
+        } finally {
+            cloud.releaseProvision(retry, template);
+        }
+    }
+
+    @Test
     void reserveProvisionSpreadsConcurrentInflightAgentsAcrossEmptyNodes() {
         ProxmoxCloud cloud = cloudPointingAtWireMock();
         cloud.setStartVmId(300);
@@ -296,14 +320,18 @@ class ProxmoxCloudTest {
 
         ProxmoxCloud.ProvisioningReservation first =
                 cloud.reserveProvision(template, hudson.model.TaskListener.NULL);
+        ProxmoxCloud replacement = new ProxmoxCloud(cloud.name);
+        replacement.setApiUrl(cloud.getApiUrl());
+        replacement.setCredentialsId(cloud.getCredentialsId());
+        replacement.setStartVmId(cloud.getStartVmId());
         ProxmoxCloud.ProvisioningReservation second =
-                cloud.reserveProvision(template, hudson.model.TaskListener.NULL);
+                replacement.reserveProvision(template, hudson.model.TaskListener.NULL);
         try {
             assertNotEquals(first.vmId(), second.vmId());
             assertNotEquals(first.candidate().targetNode(), second.candidate().targetNode(),
                     "the first in-flight reservation must count against its target");
         } finally {
-            cloud.releaseProvision(second, template);
+            replacement.releaseProvision(second, template);
             cloud.releaseProvision(first, template);
         }
     }
@@ -312,8 +340,12 @@ class ProxmoxCloudTest {
 
     @Test
     void getRunningAgentCountExcludesOfflineDeadAgents() throws Exception {
-        ProxmoxCloud cloud = new ProxmoxCloud("test-cloud");
-        cloud.setOrphanCleanupGracePeriodSeconds(1); // 1s grace
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        ProxmoxTemplate template = new ProxmoxTemplate("test-template", "pve1", 9000, "linux", 1);
+        template.setInstanceCap(1);
+        cloud.setTemplates(List.of(template));
+        cloud.setInstanceCap(1);
+        cloud.setOrphanCleanupGracePeriodSeconds(60);
 
         ProxmoxAgent agent = newAgent("agent-dead", 320);
         j.jenkins.addNode(agent);
@@ -327,42 +359,195 @@ class ProxmoxCloudTest {
         OfflineCause.ChannelTermination cause = new OfflineCause.ChannelTermination(new IOException("blip"));
         c.disconnect(cause).get();
 
-        // Just-disconnected (within the 1s grace) -> still counts as functional capacity.
+        // Just-disconnected (within the grace period) -> still counts as functional capacity.
         setOfflineCauseTimestamp(cause, System.currentTimeMillis());
         assertEquals(1, cloud.getRunningAgentCount(), "a briefly-offline agent still counts toward the cap");
+        var state = new Cloud.CloudState(Label.get("linux"), 0);
+        assertTrue(cloud.provision(state, 1).isEmpty());
 
         // Offline well beyond grace -> excluded so it cannot block a working replacement.
         setOfflineCauseTimestamp(cause, System.currentTimeMillis() - 3_600_000L);
         assertEquals(0, cloud.getRunningAgentCount(), "a long-dead offline agent must not hold a cap slot");
+        assertProvisionBatch(cloud, 1, template);
     }
 
-    // --- cloud-stats integration ---
+    // --- executor demand, instance caps and cloud-stats integration ---
 
     @Test
-    void provisionReturnsTrackedPlannedNodesCarryingActivityId() {
-        // provision() must hand the NodeProvisioner cloud-stats TrackedPlannedNodes so the activity is
-        // opened and tracked; the id carries the cloud + template names. The cap math runs on the
-        // calling thread without touching the API (the per-agent clone runs later in the future).
+    void provisionReturnsTrackedPlannedNodesCarryingActivityId() throws Exception {
         ProxmoxTemplate template = new ProxmoxTemplate("test-template", "pve1", 9000, "linux", 1);
-        ProxmoxCloud cloud = new ProxmoxCloud("test-cloud");
-        cloud.setApiUrl("http://localhost:" + wireMock.getPort());
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
         cloud.setTemplates(List.of(template));
+        assertProvisionBatch(cloud, 2, template, template);
+    }
 
-        Collection<NodeProvisioner.PlannedNode> planned =
-                cloud.provision(new Cloud.CloudState(Label.get("linux"), 0), 2);
+    @Test
+    void provisionIgnoresStaticNodesAndAgentsOfOtherClouds() throws Exception {
+        j.createSlave();
+        j.jenkins.addNode(newAgent("test-cloud-agent", 520));
+        var cloud = new ProxmoxCloud("other");
+        cloud.setApiUrl(apiUrl());
+        cloud.setCredentialsId(registerProxmoxCreds());
+        cloud.setInstanceCap(1);
+        var template = new ProxmoxTemplate("test-template", "pve1", 9000, "linux", 1);
+        template.setInstanceCap(1);
+        cloud.setTemplates(List.of(template));
+        assertProvisionBatch(cloud, 1, template);
+    }
 
-        assertEquals(2, planned.size());
-        for (NodeProvisioner.PlannedNode node : planned) {
-            assertTrue(node instanceof TrackedPlannedNode,
-                    "provision must return cloud-stats TrackedPlannedNodes");
-            ProvisioningActivity.Id id = ((TrackedPlannedNode) node).getId();
-            assertNotNull(id);
-            assertEquals("test-cloud", id.getCloudName());
-            assertEquals("test-template", id.getTemplateName());
+    @Test
+    void provisionFitsTwoTasksOnOneTwoExecutorVm() throws Exception {
+        ProxmoxTemplate template = new ProxmoxTemplate("double", "pve1", 9000, "linux", 2);
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setTemplates(List.of(template));
+        assertProvisionBatch(cloud, 2, template);
+    }
+
+    @Test
+    void provisionRoundsThreeTasksUpToTwoTwoExecutorVms() throws Exception {
+        ProxmoxTemplate template = new ProxmoxTemplate("double", "pve1", 9000, "linux", 2);
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setTemplates(List.of(template));
+        assertProvisionBatch(cloud, 3, template, template);
+    }
+
+    @Test
+    void provisionPassesOnlyRemainingDemandToTheNextMatchingTemplate() throws Exception {
+        ProxmoxTemplate first = new ProxmoxTemplate("first", "pve1", 9000, "linux", 2);
+        first.setInstanceCap(1);
+        ProxmoxTemplate other = new ProxmoxTemplate("other", "pve1", 9000, "windows", 2);
+        ProxmoxTemplate fallback = new ProxmoxTemplate("fallback", "pve1", 9000, "linux", 3);
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setTemplates(List.of(first, other, fallback));
+        assertProvisionBatch(cloud, 4, first, fallback);
+    }
+
+    @Test
+    void provisionSharesCloudCapAcrossMatchingTemplatesInOneBatch() throws Exception {
+        ProxmoxTemplate first = new ProxmoxTemplate("first", "pve1", 9000, "linux", 1);
+        first.setInstanceCap(1);
+        ProxmoxTemplate fallback = new ProxmoxTemplate("fallback", "pve1", 9000, "linux", 1);
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setInstanceCap(2);
+        cloud.setTemplates(List.of(first, fallback));
+        assertProvisionBatch(cloud, 3, first, fallback);
+    }
+
+    private void assertProvisionBatch(ProxmoxCloud cloud, int demand, ProxmoxTemplate... expected) throws Exception {
+        // Allow even an oversized batch to finish so a regression fails on VM count, not a missing stub.
+        stubProvisionSequence(500);
+        for (int i = 0; i < demand; i++) {
+            stubFor(get(urlEqualTo("/api2/json/cluster/nextid"))
+                    .inScenario("batch").whenScenarioStateIs(i == 0 ? "Started" : "allocated-" + i)
+                    .willSetStateTo("allocated-" + (i + 1))
+                    .willReturn(okJson("{\"data\":\"" + (500 + i) + "\"}")));
+        }
+        stubFor(post(urlPathMatching("/api2/json/nodes/pve1/qemu/[0-9]+/status/start"))
+                .willReturn(okJson("{\"data\":\"UPID:start\"}")));
+
+        var planned = List.copyOf(cloud.provision(new Cloud.CloudState(Label.get("linux"), 0), demand));
+        try {
+            List<Node> delivered = new ArrayList<>();
+            for (NodeProvisioner.PlannedNode node : planned) {
+                delivered.add(node.future.get(15, TimeUnit.SECONDS));
+            }
+            assertEquals(expected.length, planned.size());
+            for (int i = 0; i < expected.length; i++) {
+                var node = assertInstanceOf(TrackedPlannedNode.class, planned.get(i));
+                var agent = assertInstanceOf(ProxmoxAgent.class, delivered.get(i));
+                ProvisioningActivity.Id id = node.getId();
+                assertSame(id, agent.getId());
+                assertEquals(cloud.name, id.getCloudName());
+                assertEquals(expected[i].getName(), id.getTemplateName());
+                assertEquals(expected[i].getName(), agent.getTemplateName());
+                assertEquals(expected[i].getNumExecutors(), node.numExecutors);
+                assertEquals(node.numExecutors, agent.getNumExecutors());
+            }
+            verify(expected.length, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone")));
+        } finally {
+            for (NodeProvisioner.PlannedNode node : planned) {
+                if (!node.future.isDone()) node.future.cancel(true);
+                node.spent();
+            }
         }
     }
 
+    @Test
+    void provisionDoesNotReservePartialBatchesWhenTemplateMatchingFails() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setInstanceCap(1);
+        var first = new ProxmoxTemplate("first", "pve1", 9000, "linux", 1);
+        var broken = new ProxmoxTemplate("broken", "pve1", 9000, "linux", 1) {
+            @Override public boolean matches(Label label) {
+                throw new IllegalArgumentException("Invalid template");
+            }
+        };
+        cloud.setTemplates(List.of(first, broken));
+        var state = new Cloud.CloudState(Label.get("linux"), 0);
+        assertTrue(cloud.provision(state, 0).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> cloud.provision(state, 2));
+        verify(0, anyRequestedFor(anyUrl()));
+
+        cloud.setTemplates(List.of(first));
+        assertProvisionBatch(cloud, 1, first);
+    }
+
+    @Test
+    void configSyncKeepsCompletedLaunchReservedUntilJenkinsDiscardsIt() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setInstanceCap(1);
+        cloud.setTemplates(List.of(new ProxmoxTemplate("worker", "pve1", 9000, "old-label", 1)));
+        j.jenkins.clouds.add(cloud);
+        stubProvisionSequence(510);
+        var state = new Cloud.CloudState(Label.get("old-label"), 0);
+        var plan = cloud.provision(state, 1).iterator().next();
+
+        ProxmoxCloud replacement = new ProxmoxCloud(cloud.name);
+        replacement.setInstanceCap(1);
+        var template = new ProxmoxTemplate("worker", "pve1", 9000, "linux", 1);
+        replacement.setTemplates(List.of(template));
+        try {
+            plan.future.get(10, TimeUnit.SECONDS);
+            new ProxmoxConfigLoader().persistJenkinsChanges(List.of(replacement), j.jenkins);
+            assertSame(replacement, j.jenkins.getCloud(cloud.name));
+            assertTrue(replacement.isVmIdReserved(510));
+            assertSame(state.getLabel(), Label.get("old-label"));
+            assertTrue(j.jenkins.getLabels().contains(state.getLabel()));
+            assertTrue(state.getLabel().getClouds().contains(replacement), "Jenkins must still review pending launches");
+            assertTrue(replacement.provision(state, 1).isEmpty());
+            assertTrue(replacement.provision(new Cloud.CloudState(Label.get("linux"), 0), 1).isEmpty());
+            assertEquals(0, replacement.provisionForMinimum(template, 1));
+        } finally {
+            plan.spent(); // Jenkins also calls this when registration rolls back.
+        }
+        assertFalse(replacement.canProvision(state));
+        assertFalse(replacement.isVmIdReserved(510));
+        verify(1, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone")));
+        wireMock.resetRequests();
+        replacement.setApiUrl(cloud.getApiUrl());
+        replacement.setCredentialsId(cloud.getCredentialsId());
+        assertProvisionBatch(replacement, 1, template);
+    }
+
     // --- warm-pool minimum provisioning (issue #20) ---
+
+    @Test
+    void warmPoolReleasesTheWholeBatchWhenCloudStatsIsUnavailable() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setInstanceCap(2);
+        var template = new ProxmoxTemplate("worker", "pve1", 9000, "linux", 1);
+        cloud.setTemplates(List.of(template));
+        var listeners = j.jenkins.getExtensionList(CloudStatistics.ProvisioningListener.class);
+        var listener = CloudStatistics.ProvisioningListener.get();
+        assertTrue(listeners.remove(listener));
+        try {
+            assertEquals(0, cloud.provisionForMinimum(template, 2));
+            verify(0, anyRequestedFor(anyUrl()));
+        } finally {
+            listeners.add(listener);
+        }
+        assertProvisionBatch(cloud, 2, template, template);
+    }
 
     @Test
     void provisionForMinimumRespectsTemplateCapWithoutHittingApi() throws Exception {

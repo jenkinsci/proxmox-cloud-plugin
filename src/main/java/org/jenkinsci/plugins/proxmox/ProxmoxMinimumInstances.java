@@ -69,10 +69,8 @@ public final class ProxmoxMinimumInstances {
             for (ProxmoxTemplate template : proxmoxCloud.getTemplates()) {
                 int min = template.getInstanceMin();
                 if (min <= 0) continue;
-                int deficit = min - template.getNumActiveAgents(proxmoxCloud);
-                if (deficit <= 0) continue;
                 try {
-                    int added = proxmoxCloud.provisionForMinimum(template, deficit);
+                    int added = proxmoxCloud.provisionForMinimum(template, min);
                     if (added > 0) {
                         LOGGER.info("Warm pool: provisioned " + added + " agent(s) for template "
                                 + template.getName() + " in cloud " + proxmoxCloud.name

@@ -246,11 +246,8 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
                 }
                 if (!description.contains(marker)) continue;
 
-                // Never destroy a VM that a provision is mid-flight on. Between clone and start the
-                // VM is stopped and has no node yet, so the running-grace below would not protect it
-                // and it would be reaped out from under the provisioning thread (qmstart then fails
-                // with "NNN.conf does not exist"). reserveVmId/releaseVmId bracket the whole clone
-                // -> configure -> start, so the id is reserved for exactly that window.
+                // A clone can be stopped and have no node yet, so the running grace period cannot
+                // protect it. Reservations cover cloning through Jenkins registration or discard.
                 if (cloud.isVmIdReserved(vm.vmid())) continue;
 
                 // Protect a freshly-started VM whose agent has not registered yet: skip a running VM
