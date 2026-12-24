@@ -217,6 +217,21 @@ public class ProxmoxCloud extends Cloud {
         return state.isPending(vmId);
     }
 
+    /** Exclude new allocations while checking and removing an orphan. Release with releaseVmId. */
+    boolean tryReserveForCleanup(int vmId) {
+        ProxmoxProvisioning state = provisioning();
+        synchronized (state.placement) {
+            if (!state.placement.reservedVmIds.add(vmId)) return false;
+        }
+        // A finished clone can still be waiting for Jenkins registration. Check this after
+        // claiming the ID, without holding the placement lock across the handoff.
+        if (state.isPending(vmId)) {
+            releaseVmId(vmId);
+            return false;
+        }
+        return true;
+    }
+
     @Override
     public Collection<NodeProvisioner.PlannedNode> provision(CloudState state, int excessWorkload) {
         var plans = provisioning().plan(this, state.getLabel(), excessWorkload);

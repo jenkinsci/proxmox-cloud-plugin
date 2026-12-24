@@ -243,16 +243,11 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
                     continue;
                 }
 
-                // A clone can be stopped and have no node yet, so the running grace period cannot
-                // protect it. Reservations cover cloning through Jenkins registration or discard.
-                if (cloud.isVmIdReserved(vm.vmid())) continue;
-
                 // Protect a freshly-started VM whose agent has not registered yet: skip a running VM
-                // still within the grace period. A non-running orphan is destroyed regardless.
+                // still within the grace period. Stopped clones rely on the reservation below.
                 if ("running".equals(vm.status()) && vm.uptime() * 1000L < graceMs) continue;
 
-                LOGGER.fine("Destroying orphaned VM " + vm.vmid() + " (" + vm.name() + ") on " + nodeName);
-                destroyVm(client, cloud, nodeName, vm.vmid());
+                destroyOrphan(jenkins, client, cloud, nodeName, vm);
             }
         }
 
@@ -275,10 +270,11 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
                 continue;
             }
             try {
-                if (da.vmExists()) {
+                if (da.vmExists() && ProxmoxVms.confirmOwnedByCloud(
+                        client, agent.getProxmoxNode(), agent.getVmId(), cloud.name)) {
                     LOGGER.fine("Destroying VM " + agent.getVmId() + " on " + agent.getProxmoxNode()
                             + " backing dead agent " + agent.getNodeName() + " (" + da.reason() + ")");
-                    destroyVm(client, cloud, agent.getProxmoxNode(), agent.getVmId());
+                    stopAndDestroyVm(client, cloud, agent.getProxmoxNode(), agent.getVmId());
                 }
                 String detail = switch (da.reason()) {
                     case VM_GONE -> "backing VM no longer exists";
@@ -347,14 +343,26 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
         return dead;
     }
 
-    private void destroyVm(ProxmoxClient client, ProxmoxCloud cloud, String nodeName, int vmId) {
-        // Ids are reused, so verify the VM still carries our marker before destroying it: a stale
-        // call must not kill a VM whose id was re-cloned by a newer agent or created manually.
-        if (!ProxmoxVms.confirmOwnedByCloud(client, nodeName, vmId, cloud.name)) {
-            LOGGER.fine("VM " + vmId + " on " + nodeName + " is gone or no longer managed by cloud "
-                    + cloud.name + "; skipping destroy");
-            return;
+    private void destroyOrphan(Jenkins jenkins, ProxmoxClient client, ProxmoxCloud cloud,
+                               String nodeName, VirtualMachine vm) {
+        int vmId = vm.vmid();
+        if (!cloud.tryReserveForCleanup(vmId)) return;
+        try {
+            if (!ProxmoxVms.confirmOwnedByCloud(client, nodeName, vmId, cloud.name)) return;
+            // A clone listed as stopped may have started and registered during either API read.
+            // Check live nodes after the handoff from the provisioning reservation to Jenkins.
+            for (var node : jenkins.getNodes()) {
+                if (node instanceof ProxmoxAgent agent && agent.getVmId() == vmId
+                        && cloud.name.equals(agent.getCloudName())) return;
+            }
+            LOGGER.fine("Destroying orphaned VM " + vmId + " (" + vm.name() + ") on " + nodeName);
+            stopAndDestroyVm(client, cloud, nodeName, vmId);
+        } finally {
+            cloud.releaseVmId(vmId);
         }
+    }
+
+    private void stopAndDestroyVm(ProxmoxClient client, ProxmoxCloud cloud, String nodeName, int vmId) {
         try {
             try {
                 String upid = client.stopVm(nodeName, vmId);
