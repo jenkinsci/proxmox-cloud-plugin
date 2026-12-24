@@ -527,6 +527,7 @@ class ProxmoxCloudTest {
             new ProxmoxConfigLoader().persistJenkinsChanges(List.of(replacement), j.jenkins);
             assertSame(replacement, j.jenkins.getCloud(cloud.name));
             assertTrue(replacement.isVmIdReserved(510));
+            assertFalse(replacement.tryReserveForCleanup(510), "a finished clone is awaiting registration");
             assertSame(state.getLabel(), Label.get("old-label"));
             assertTrue(j.jenkins.getLabels().contains(state.getLabel()));
             assertTrue(state.getLabel().getClouds().contains(replacement), "Jenkins must still review pending launches");

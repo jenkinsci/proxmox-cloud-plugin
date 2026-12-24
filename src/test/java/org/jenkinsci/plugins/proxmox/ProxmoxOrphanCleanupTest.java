@@ -3,16 +3,21 @@ package org.jenkinsci.plugins.proxmox;
 import com.cloudbees.plugins.credentials.CredentialsScope;
 import com.cloudbees.plugins.credentials.SystemCredentialsProvider;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import com.google.gson.JsonObject;
+import hudson.model.Computer;
 import hudson.model.Node;
 import hudson.model.TaskListener;
 import hudson.util.Secret;
 import org.jenkinsci.plugins.proxmox.ProxmoxOrphanCleanup.DeadAgent;
+import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
 import org.jenkinsci.plugins.proxmox.config.CloneStrategy;
 import org.jenkinsci.plugins.proxmox.config.JavaDistribution;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxTokenCredentialsImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
@@ -22,9 +27,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntConsumer;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -57,9 +64,13 @@ class ProxmoxOrphanCleanupTest {
     }
 
     private ProxmoxAgent newAgent(String name, String node, int vmId) throws Exception {
+        return newAgent(name, node, vmId, "test-cloud");
+    }
+
+    private ProxmoxAgent newAgent(String name, String node, int vmId, String cloudName) throws Exception {
         ProxmoxLauncher launcher = new ProxmoxLauncher("ssh-cred", "java", "", 1, null, JavaDistribution.NONE, 0, null);
         return new ProxmoxAgent(name, "/home/jenkins", 1, Node.Mode.NORMAL, "linux",
-                launcher, "test-cloud", "test-template", node, vmId, 10, 0, null);
+                launcher, cloudName, "test-template", node, vmId, 10, 0, null);
     }
 
     /** Make an agent look older than the grace period so cleanup will act on it. */
@@ -369,6 +380,7 @@ class ProxmoxOrphanCleanupTest {
         new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
 
         verify(2, getRequestedFor(urlEqualTo(config)));
+        assertFalse(cloud.isVmIdReserved(503));
         verify(0, postRequestedFor(anyUrl()));
         verify(0, deleteRequestedFor(anyUrl()));
     }
@@ -433,10 +445,115 @@ class ProxmoxOrphanCleanupTest {
 
             new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
 
+            assertTrue(cloud.isVmIdReserved(reserved));
             verify(0, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/412")));
         } finally {
             cloud.releaseVmId(reserved);
         }
+    }
+
+    // Finish a launch at a specific network boundary without racing a background thread.
+    private ProxmoxCloud cloudWithConfigReadHook(IntConsumer afterRead) {
+        ProxmoxClient api = new ProxmoxClient("http://localhost:" + wireMock.getPort(),
+                "user@pve!token", Secret.fromString("secret"), false) {
+            private int reads;
+
+            @Override public JsonObject getVmConfig(String node, int vmId) {
+                JsonObject config = super.getVmConfig(node, vmId);
+                afterRead.accept(++reads);
+                return config;
+            }
+        };
+        ProxmoxCloud cloud = new ProxmoxCloud("test-cloud") {
+            @Override public ProxmoxClient getClient() { return api; }
+        };
+        cloud.setTemplates(List.of(new ProxmoxTemplate("test-template", "pve1", 9000, "linux", 1)));
+        return cloud;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void cleanupSparesAnAgentRegisteredDuringEitherOwnershipRead(int registerOnRead) throws Exception {
+        stubManagedVm303("stopped");
+        ProxmoxAgent agent = newAgent("custom-prefix-303", "pve1", 303);
+        ProxmoxCloud provisioning = cloudPointingAtWireMock();
+        if (registerOnRead == 1) {
+            stubFor(get(urlEqualTo("/api2/json/cluster/nextid")).willReturn(okJson("{\"data\":\"303\"}")));
+            assertEquals(303, provisioning.reserveVmId());
+        }
+        ProxmoxCloud cloud = cloudWithConfigReadHook(read -> {
+            if (read != registerOnRead) return;
+            try {
+                assertDoesNotThrow(() -> j.jenkins.addNode(agent));
+            } finally {
+                if (registerOnRead == 1) provisioning.releaseVmId(303);
+            }
+        });
+
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+
+        assertSame(agent, j.jenkins.getNode(agent.getNodeName()));
+        assertFalse(cloud.isVmIdReserved(303));
+        verify(0, postRequestedFor(anyUrl()));
+        verify(0, deleteRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void failedOrphanRemovalReleasesItsVmId() {
+        stubManagedVm303("stopped");
+        String vm = "/api2/json/nodes/pve1/qemu/303";
+        stubFor(delete(urlPathEqualTo(vm)).willReturn(aResponse().withStatus(500)));
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+
+        verify(1, deleteRequestedFor(urlPathEqualTo(vm)));
+        assertFalse(cloud.isVmIdReserved(303));
+    }
+
+    @Test
+    void cleanupExcludesOnlyItsOwnIdDuringTheFinalOwnershipRead() {
+        stubManagedVm303("stopped");
+        ProxmoxCloud provisioning = cloudPointingAtWireMock();
+        stubFor(get(urlEqualTo("/api2/json/cluster/nextid")).willReturn(okJson("{\"data\":\"303\"}")));
+        stubFor(get(urlEqualTo("/api2/json/cluster/nextid?vmid=304")).willReturn(okJson("{\"data\":\"304\"}")));
+        ProxmoxCloud cloud = cloudWithConfigReadHook(read -> {
+            if (read != 2) return;
+            // A separate worker must be able to acquire the placement lock during this API call.
+            var allocation = Computer.threadPoolForRemoting.submit(() -> {
+                int id = provisioning.reserveVmId();
+                try {
+                    return id;
+                } finally {
+                    provisioning.releaseVmId(id);
+                }
+            });
+            int allocated = assertDoesNotThrow(() -> allocation.get(10, TimeUnit.SECONDS));
+            assertEquals(304, allocated);
+        });
+
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+
+        verify(2, getRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303/config")));
+        verify(1, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303")));
+        assertFalse(provisioning.isVmIdReserved(303));
+    }
+
+    @Test
+    void unrelatedNodesDoNotProtectAnOrphan() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        stubManagedVm303("stopped");
+        j.createSlave();
+        j.jenkins.addNode(newAgent("same-cloud", "pve1", 304));
+        j.jenkins.addNode(newAgent("same-id", "pve1", 303, "test-cloud-other"));
+
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+
+        verify(1, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303/status/stop")));
+        verify(1, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303")));
+        assertNotNull(j.jenkins.getNode("same-cloud"));
+        assertNotNull(j.jenkins.getNode("same-id"));
+        assertFalse(cloud.isVmIdReserved(303));
     }
 
     @Test
