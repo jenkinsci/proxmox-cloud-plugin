@@ -148,7 +148,7 @@ public class ProxmoxTemplate implements Describable<ProxmoxTemplate> {
 
         CloneOptions cloneOpts = new CloneOptions(
                 newVmId, vmName,
-                "jenkins-managed;cloud:" + cloud.name + ";template:" + name,
+                ProxmoxVms.managedDescription(cloud.name, name),
                 cloneStrategy == CloneStrategy.FULL,
                 targetStorage, targetPool,
                 sourceNode.equals(targetNode) ? null : targetNode);

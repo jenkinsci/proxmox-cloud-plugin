@@ -327,6 +327,53 @@ class ProxmoxOrphanCleanupTest {
     }
 
     @Test
+    void cleanupRejectsLongerCloudNamesForStoppedAndPastGraceRunningVms() {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu")).willReturn(okJson("""
+                {"data":[
+                    {"vmid":501,"status":"stopped","uptime":0,"template":0},
+                    {"vmid":502,"status":"running","uptime":100000,"template":0}
+                ]}
+                """)));
+        stubFor(get(urlPathMatching("/api2/json/nodes/pve1/qemu/(501|502)/config")).willReturn(okJson("""
+                {"data":{"description":"jenkins-managed;cloud:test-cloud-extra;template:test-template"}}
+                """)));
+
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+
+        // Reject both at discovery, before the final ownership check.
+        verify(1, getRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/501/config")));
+        verify(1, getRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/502/config")));
+        verify(0, postRequestedFor(anyUrl()));
+        verify(0, deleteRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void cleanupRechecksExactCloudNameAfterVmIdReuse() {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        String config = "/api2/json/nodes/pve1/qemu/503/config";
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu")).willReturn(okJson("""
+                {"data":[{"vmid":503,"status":"stopped","template":0}]}
+                """)));
+        stubFor(get(urlEqualTo(config))
+                .inScenario("VM reuse").whenScenarioStateIs("Started").willSetStateTo("reused")
+                .willReturn(okJson("""
+                        {"data":{"description":"jenkins-managed;cloud:test-cloud;template:test-template"}}
+                        """)));
+        stubFor(get(urlEqualTo(config))
+                .inScenario("VM reuse").whenScenarioStateIs("reused")
+                .willReturn(okJson("""
+                        {"data":{"description":"jenkins-managed;cloud:test-cloud-extra;template:test-template"}}
+                        """)));
+
+        new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
+
+        verify(2, getRequestedFor(urlEqualTo(config)));
+        verify(0, postRequestedFor(anyUrl()));
+        verify(0, deleteRequestedFor(anyUrl()));
+    }
+
+    @Test
     void cleanup_skipsOrphanedRunningVmWithinGracePeriod() throws Exception {
         ProxmoxCloud cloud = cloudPointingAtWireMock(); // grace = 600s default
         // A jenkins-managed VM with no Jenkins node, running, uptime only 5s -> likely a clone whose

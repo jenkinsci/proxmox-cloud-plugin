@@ -182,7 +182,6 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
 
     void cleanupCloud(ProxmoxCloud cloud, Jenkins jenkins) {
         ProxmoxClient client = cloud.getClient();
-        String marker = "jenkins-managed;cloud:" + cloud.name;
         long graceMs = (long) cloud.getOrphanCleanupGracePeriodSeconds() * 1000;
 
         // Agents Jenkins currently knows about for this cloud, and when each went offline (captured
@@ -236,15 +235,13 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
                 if (vm.isTemplate()) continue;
                 if (knownVmIds.contains(vm.vmid())) continue;
 
-                String description;
                 try {
                     JsonObject config = client.getVmConfig(nodeName, vm.vmid());
-                    description = config.has("description") ? config.get("description").getAsString() : "";
+                    if (!ProxmoxVms.isManagedByCloud(config, cloud.name)) continue;
                 } catch (ProxmoxException e) {
                     LOGGER.log(Level.WARNING, "Failed to read config for VM " + vm.vmid() + " on " + nodeName, e);
                     continue;
                 }
-                if (!description.contains(marker)) continue;
 
                 // A clone can be stopped and have no node yet, so the running grace period cannot
                 // protect it. Reservations cover cloning through Jenkins registration or discard.

@@ -1,6 +1,7 @@
 package org.jenkinsci.plugins.proxmox;
 
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import hudson.util.Secret;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
@@ -12,7 +13,9 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -47,8 +50,65 @@ class ProxmoxVmsTest {
 
     @Test
     void isManagedByCloud_trueWhenMarkerPresent() {
+        assertEquals("jenkins-managed;cloud:pve01;template:linux", ProxmoxVms.managedDescription("pve01", "linux"));
         assertTrue(ProxmoxVms.isManagedByCloud(
                 configWithDescription("jenkins-managed;cloud:pve01;template:linux"), "pve01"));
+        assertTrue(ProxmoxVms.isManagedByCloud(configWithDescription("jenkins-managed;cloud:pve01"), "pve01"));
+        assertTrue(ProxmoxVms.isManagedByCloud(
+                configWithDescription("jenkins-managed;cloud:Build (A)+;template:JDK 21"), "Build (A)+"));
+    }
+
+    @Test
+    void ownershipRequiresTheWholeCloudName() {
+        JsonObject config = configWithDescription("jenkins-managed;cloud:build-east;template:linux");
+        assertTrue(ProxmoxVms.isManagedByCloud(config, "build-east"));
+        assertFalse(ProxmoxVms.isManagedByCloud(config, "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(config, "Build-east"));
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription("jenkins-managed;cloud:build2"), "build"));
+    }
+
+    @Test
+    void namesCanContainPunctuationOutsideTheFieldDelimiters() {
+        String description = ProxmoxVms.managedDescription("build;east", "linux;arm");
+        assertEquals("jenkins-managed;cloud:build;east;template:linux;arm", description);
+        JsonObject config = configWithDescription(description);
+        assertTrue(ProxmoxVms.isManagedByCloud(config, "build;east"));
+        assertFalse(ProxmoxVms.isManagedByCloud(config, "build"));
+    }
+
+    @Test
+    void refusesToCreateAnAmbiguousOwnershipMarker() {
+        assertThrows(IllegalArgumentException.class, () -> ProxmoxVms.managedDescription("build;template:east", "linux"));
+        assertThrows(IllegalArgumentException.class, () -> ProxmoxVms.managedDescription("build", "linux;cloud:other"));
+        assertThrows(IllegalArgumentException.class, () -> ProxmoxVms.managedDescription("build", "linux\rnotes"));
+    }
+
+    @Test
+    void rejectsMalformedOrAmbiguousOwnership() {
+        String marker = "jenkins-managed;cloud:build";
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription("notes " + marker), "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription(marker + ";template:  "), "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription(marker + ";template:"), "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription(marker + ";template:linux;cloud:other"), "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription(marker + ";template:linux\n" + marker), "build"));
+        JsonObject ambiguous = configWithDescription(marker + ";template:east;template:linux");
+        assertFalse(ProxmoxVms.isManagedByCloud(ambiguous, "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(ambiguous, "build;template:east"));
+        assertFalse(ProxmoxVms.isManagedByCloud(configWithDescription("jenkins-managed;cloud: "), " "));
+    }
+
+    @Test
+    void rejectsNonStringDescription() {
+        JsonObject config = new JsonObject();
+        JsonArray array = new JsonArray();
+        array.add("jenkins-managed;cloud:build");
+        config.add("description", array);
+        assertFalse(ProxmoxVms.isManagedByCloud(config, "build"));
+        config.addProperty("description", 42);
+        assertFalse(ProxmoxVms.isManagedByCloud(config, "build"));
+        config.addProperty("description", (String) null);
+        assertFalse(ProxmoxVms.isManagedByCloud(config, "build"));
+        assertFalse(ProxmoxVms.isManagedByCloud(null, "build"));
     }
 
     @Test

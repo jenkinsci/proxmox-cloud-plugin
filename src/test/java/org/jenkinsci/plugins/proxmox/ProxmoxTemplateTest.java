@@ -676,9 +676,35 @@ class ProxmoxTemplateTest {
         assertEquals("test-cloud", agent.getCloudName());
         assertEquals("pve1", agent.getProxmoxNode());
         verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone"))
-                .withRequestBody(containing("jenkins-managed%3Bcloud%3Atest-cloud%3Btemplate%3At")));
+                .withRequestBody(containing("full=1"))
+                .withRequestBody(containing("description=jenkins-managed%3Bcloud%3Atest-cloud%3Btemplate%3At")));
         verify(0, putRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/config")));
         verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/300/status/start")));
+    }
+
+    @Test
+    void linkedCloneCarriesTheSameOwnershipMarker() throws Exception {
+        ProxmoxCloud cloud = cloudAtWireMock(registerCreds());
+        ProxmoxTemplate template = new ProxmoxTemplate("t", "pve1", 9000, "linux", 1);
+        template.setCloneStrategy(CloneStrategy.LINKED);
+        stubMinimalProvision(300);
+
+        template.provision(cloud, hudson.model.TaskListener.NULL, 300, null);
+
+        verify(postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone"))
+                .withRequestBody(containing("full=0"))
+                .withRequestBody(containing("description=jenkins-managed%3Bcloud%3Atest-cloud%3Btemplate%3At")));
+    }
+
+    @Test
+    void ambiguousOwnershipPreventsTheCloneRequest() {
+        ProxmoxCloud cloud = cloudAtWireMock(registerCreds());
+        ProxmoxTemplate template = new ProxmoxTemplate("linux;cloud:other", "pve1", 9000, "linux", 1);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> template.provision(cloud, hudson.model.TaskListener.NULL, 300, null));
+
+        verify(0, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone")));
     }
 
     @Test

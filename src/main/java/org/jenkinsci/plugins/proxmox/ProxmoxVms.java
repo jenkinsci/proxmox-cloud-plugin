@@ -1,6 +1,7 @@
 package org.jenkinsci.plugins.proxmox;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxClient;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxException;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxResourceNotFoundException;
@@ -12,27 +13,49 @@ import org.jenkinsci.plugins.proxmox.api.ProxmoxResourceNotFoundException;
  * <p>VM ids are reused: Proxmox hands back the lowest free id, so a freed agent id can be re-cloned
  * immediately. A stale or duplicate terminate must therefore never destroy a VM by id alone, or it
  * could kill a newer agent's VM (or a manually-created VM) that happens to share the id. These
- * helpers gate destruction on the {@code jenkins-managed;cloud:<name>} description marker and treat a
+ * helpers gate destruction on the exact cloud name in the VM description and treat a
  * missing VM as already-destroyed so a double-terminate is a no-op rather than an error.
  */
 final class ProxmoxVms {
 
+    private static final String CLOUD_FIELD = ";cloud:";
+    private static final String PREFIX = "jenkins-managed" + CLOUD_FIELD;
+    private static final String TEMPLATE_FIELD = ";template:";
+
     private ProxmoxVms() {}
 
-    /** The description marker stamped on every VM this cloud clones (see {@link ProxmoxTemplate}). */
-    static String cloudMarker(String cloudName) {
-        return "jenkins-managed;cloud:" + cloudName;
+    static String managedDescription(String cloudName, String templateName) {
+        String description = PREFIX + cloudName + TEMPLATE_FIELD + templateName;
+        if (!matchesCloud(description, cloudName)) {
+            throw new IllegalArgumentException(
+                    "Cloud and template names must be nonblank and cannot contain line breaks, ;cloud: or ;template:");
+        }
+        return description;
     }
 
     /**
-     * Whether a VM config carries the given cloud's managed marker. Pure and package-private for
-     * unit testing.
+     * Accept the complete cloud-only or cloud-and-template marker. An unescaped field
+     * delimiter makes ownership ambiguous, and a cloud name can be a prefix of another.
      */
     static boolean isManagedByCloud(JsonObject config, String cloudName) {
-        if (config == null || !config.has("description") || config.get("description").isJsonNull()) {
+        if (config == null || !(config.get("description") instanceof JsonPrimitive value) || !value.isString()) {
             return false;
         }
-        return config.get("description").getAsString().contains(cloudMarker(cloudName));
+        return matchesCloud(value.getAsString(), cloudName);
+    }
+
+    private static boolean matchesCloud(String description, String cloudName) {
+        if (!description.startsWith(PREFIX) || description.contains("\n") || description.contains("\r")) {
+            return false;
+        }
+        String fields = description.substring(PREFIX.length());
+        if (fields.contains(CLOUD_FIELD)) {
+            return false;
+        }
+        // Preserve empty fields. A third part means there are two possible template boundaries.
+        String[] names = fields.split(TEMPLATE_FIELD, 3);
+        return !names[0].isBlank() && names[0].equals(cloudName)
+                && (names.length == 1 || (names.length == 2 && !names[1].isBlank()));
     }
 
     /**
