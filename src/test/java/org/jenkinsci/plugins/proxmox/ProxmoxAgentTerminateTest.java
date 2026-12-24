@@ -235,6 +235,23 @@ class ProxmoxAgentTerminateTest {
     }
 
     @Test
+    void staleAgentLeavesVmOwnedByLongerCloudNameUntouched() throws Exception {
+        stubOwnedVm();
+        ProxmoxAgent stale = registerAgent();
+        stubFor(get(urlEqualTo(VM + "/config")).willReturn(okJson("""
+                {"data":{"description":"jenkins-managed;cloud:test-cloud-east;template:test-template"}}
+                """)));
+
+        stale.terminate();
+
+        assertNull(j.jenkins.getNode(stale.getNodeName()));
+        verify(1, getRequestedFor(urlEqualTo(VM + "/config")));
+        verify(0, postRequestedFor(urlPathEqualTo(VM + "/status/shutdown")));
+        verify(0, postRequestedFor(urlPathEqualTo(VM + "/status/stop")));
+        verify(0, deleteRequestedFor(urlPathEqualTo(VM)));
+    }
+
+    @Test
     void skipsDestroyWhenVmIdHasBeenReused() throws Exception {
         cloud.setDestroyUnreferencedDisks("false");
         // The id now hosts a VM that is not ours -> must not be destroyed.

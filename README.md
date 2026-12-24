@@ -544,16 +544,22 @@ prevent deletion.
 
 Enable **Cleanup Orphaned Agents** on the cloud to run a background reconciler. Each pass:
 
-- destroys VMs tagged `jenkins-managed` for this cloud that have no corresponding Jenkins node
+- destroys VMs marked `jenkins-managed` for this cloud that have no corresponding Jenkins node
   (leaked, for example, by a controller crash mid-provision), and
 - removes Jenkins nodes whose backing VM is gone or stopped, or whose agent channel has been offline
   past the grace period while the VM still runs.
 
 The **Orphan Cleanup Period** (default 600s, minimum 30s) controls how often a cloud is reconciled
-and is editable live in the UI. A freshly cloned or briefly disconnected agent is protected by the
-**Orphan Cleanup Grace Period** (default 300s) so it is never reaped mid-launch. Every destroy first
-re-confirms the VM still carries this cloud's ownership marker, so a reused VM ID is never destroyed
-by mistake.
+and is editable live in the UI. The **Orphan Cleanup Grace Period** (default 300s) protects
+recently started VMs and briefly disconnected agents.
+
+Before deleting a VM, the plugin checks the exact, case-sensitive cloud name in its Proxmox
+description. For example, cleanup for `build` leaves VMs owned by `build-east` alone.
+Keep the generated `jenkins-managed;cloud:<name>;template:<name>` description intact.
+The cloud-only form `jenkins-managed;cloud:<name>` is also recognized. Provisioning rejects
+names containing line breaks or the reserved separators `;cloud:` and `;template:` before cloning.
+If you already use these names, review affected VMs manually before upgrading. The plugin
+skips automatic deletion when the description is ambiguous.
 
 > Lowering a cloud's period *below* the cadence the reconciler is already scheduled at requires a
 > Jenkins restart to take effect faster; an administrative monitor surfaces this when it happens.
