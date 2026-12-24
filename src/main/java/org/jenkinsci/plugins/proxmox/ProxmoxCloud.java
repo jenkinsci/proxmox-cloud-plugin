@@ -65,6 +65,7 @@ public class ProxmoxCloud extends Cloud {
     private String credentialsId;
     private boolean ignoreSslErrors = false;
     private int instanceCap;
+    private boolean noDelayProvisioning;
     private int operationTimeout = 300;
     private int startVmId;
     private Boolean destroyUnreferencedDisks;
@@ -408,6 +409,7 @@ public class ProxmoxCloud extends Cloud {
     public String getCredentialsId() { return credentialsId; }
     public boolean isIgnoreSslErrors() { return ignoreSslErrors; }
     public int getInstanceCap() { return instanceCap; }
+    public boolean isNoDelayProvisioning() { return noDelayProvisioning; }
     public int getOperationTimeout() { return operationTimeout; }
     public int getStartVmId() { return startVmId; }
     // Older clouds have no stored value and have always requested the disk scan.
@@ -457,12 +459,18 @@ public class ProxmoxCloud extends Cloud {
         if (v < 0) throw new IllegalArgumentException("Start VM ID must be non-negative");
         this.startVmId = v;
     }
-    // Bind the scalar before JCasC's boolean converter can turn a typo into an opt-out.
+    // Bind the scalar before JCasC's boolean converter can silently turn a typo into false.
+    @DataBoundSetter public void setNoDelayProvisioning(String value) {
+        this.noDelayProvisioning = parseBoolean("noDelayProvisioning", value);
+    }
     @DataBoundSetter public void setDestroyUnreferencedDisks(String value) {
+        this.destroyUnreferencedDisks = parseBoolean("destroyUnreferencedDisks", value);
+    }
+    private static boolean parseBoolean(String field, String value) {
         if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
-            throw new IllegalArgumentException("destroyUnreferencedDisks must be true or false");
+            throw new IllegalArgumentException(field + " must be true or false");
         }
-        this.destroyUnreferencedDisks = Boolean.valueOf(value);
+        return Boolean.parseBoolean(value);
     }
     @DataBoundSetter public void setCleanupOrphanedAgents(boolean v) { this.cleanupOrphanedAgents = v; }
     @DataBoundSetter public void setOrphanCleanupGracePeriodSeconds(int v) {

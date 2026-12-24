@@ -132,18 +132,21 @@ class ProxmoxCloudTest {
     }
 
     @Test
-    void diskScanDefaultsOnForNewAndLegacyClouds() {
-        assertTrue(new ProxmoxCloud("new").isDestroyUnreferencedDisks());
+    void newAndLegacyCloudsUseStandardProvisioningAndScanForDisks() {
+        ProxmoxCloud cloud = new ProxmoxCloud("new");
+        assertFalse(cloud.isNoDelayProvisioning());
+        assertTrue(cloud.isDestroyUnreferencedDisks());
         ProxmoxCloud legacy = (ProxmoxCloud) Jenkins.XSTREAM2.fromXML("""
                 <org.jenkinsci.plugins.proxmox.ProxmoxCloud>
                   <name>legacy</name>
                 </org.jenkinsci.plugins.proxmox.ProxmoxCloud>
                 """);
+        assertFalse(legacy.isNoDelayProvisioning());
         assertTrue(legacy.isDestroyUnreferencedDisks());
     }
 
     @Test
-    void diskScanCanBeDisabledPerCloudInConfigurationAsCode(@TempDir Path dir) throws Exception {
+    void provisioningAndDiskScanOptionsRoundTripPerCloudInConfigurationAsCode(@TempDir Path dir) throws Exception {
         Path yaml = Files.writeString(dir.resolve("clouds.yaml"), """
                 jenkins:
                   clouds:
@@ -151,53 +154,66 @@ class ProxmoxCloudTest {
                         name: legacy
                     - proxmox:
                         name: skip-scan
+                        noDelayProvisioning: "true"
                         destroyUnreferencedDisks: false
                     - proxmox:
                         name: scan
+                        noDelayProvisioning: false
                         destroyUnreferencedDisks: true
                 """);
         ConfigurationAsCode.get().configure(yaml.toString());
 
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("legacy")).isNoDelayProvisioning());
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("skip-scan")).isNoDelayProvisioning());
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("scan")).isNoDelayProvisioning());
         assertTrue(((ProxmoxCloud) j.jenkins.getCloud("legacy")).isDestroyUnreferencedDisks());
         assertFalse(((ProxmoxCloud) j.jenkins.getCloud("skip-scan")).isDestroyUnreferencedDisks());
         assertTrue(((ProxmoxCloud) j.jenkins.getCloud("scan")).isDestroyUnreferencedDisks());
 
         var context = new ConfigurationContext(ConfiguratorRegistry.get());
         var exported = Util.getJenkinsRoot(context).get("clouds").asSequence();
-        var optOut = exported.get(1).asMapping().get("proxmox").asMapping();
-        assertEquals("skip-scan", optOut.get("name").asScalar().getValue());
-        assertEquals("false", optOut.get("destroyUnreferencedDisks").asScalar().getValue());
+        var configured = exported.get(1).asMapping().get("proxmox").asMapping();
+        assertEquals("skip-scan", configured.get("name").asScalar().getValue());
+        assertEquals("true", configured.get("noDelayProvisioning").asScalar().getValue());
+        assertEquals("false", configured.get("destroyUnreferencedDisks").asScalar().getValue());
     }
 
     @Test
-    void diskScanRejectsTyposInConfigurationAsCode(@TempDir Path dir) throws IOException {
-        Path yaml = Files.writeString(dir.resolve("clouds.yaml"), """
-                jenkins:
-                  clouds:
-                    - proxmox:
-                        name: typo
-                        destroyUnreferencedDisks: flase
-                """);
-        assertThrows(ConfiguratorException.class, () -> ConfigurationAsCode.get().configure(yaml.toString()));
-        assertNull(j.jenkins.getCloud("typo"));
+    void cloudOptionsRejectTyposInConfigurationAsCode(@TempDir Path dir) throws IOException {
+        for (String field : List.of("noDelayProvisioning", "destroyUnreferencedDisks")) {
+            Path yaml = Files.writeString(dir.resolve("clouds.yaml"), """
+                    jenkins:
+                      clouds:
+                        - proxmox:
+                            name: typo
+                            %s: flase
+                    """.formatted(field));
+            assertThrows(ConfiguratorException.class, () -> ConfigurationAsCode.get().configure(yaml.toString()), field);
+            assertNull(j.jenkins.getCloud("typo"));
+        }
     }
 
     @Test
-    void diskScanFormPersistsIndependentlyOfOrphanCleanup() throws Exception {
+    void provisioningAndDiskScanOptionsPersistIndependentlyOfOrphanCleanup() throws Exception {
         ProxmoxCloud cloud = cloudPointingAtWireMock();
         j.jenkins.clouds.add(cloud);
         JenkinsRule.WebClient wc = j.createWebClient();
         wc.getOptions().setThrowExceptionOnScriptError(false);
-        for (boolean enabled : new boolean[]{false, true}) {
+        for (boolean enableNoDelay : new boolean[]{true, false}) {
             HtmlPage page = wc.goTo(cloud.getUrl() + "configure");
+            HtmlCheckBoxInput noDelay = page.querySelector("input[name='_.noDelayProvisioning']");
+            assertEquals(cloud.isNoDelayProvisioning(), noDelay.isChecked());
+            assertFalse(noDelay.isDisabled());
+            noDelay.setChecked(enableNoDelay);
             HtmlCheckBoxInput scan = page.querySelector("input[name='_.destroyUnreferencedDisks']");
-            assertEquals(!enabled, scan.isChecked());
+            assertEquals(cloud.isDestroyUnreferencedDisks(), scan.isChecked());
             assertFalse(scan.isDisabled());
-            scan.setChecked(enabled);
+            scan.setChecked(!enableNoDelay);
             j.submit(page.getFormByName("config"));
             j.jenkins.reload();
             cloud = (ProxmoxCloud) j.jenkins.getCloud("test-cloud");
-            assertEquals(enabled, cloud.isDestroyUnreferencedDisks());
+            assertEquals(enableNoDelay, cloud.isNoDelayProvisioning());
+            assertEquals(!enableNoDelay, cloud.isDestroyUnreferencedDisks());
             assertFalse(cloud.isCleanupOrphanedAgents());
         }
     }
@@ -659,6 +675,7 @@ class ProxmoxCloudTest {
     @Test
     void copyTemplateControlHiddenInReadOnlyMode() throws Exception {
         ProxmoxCloud cloud = createTestCloud();
+        cloud.setNoDelayProvisioning("true");
         cloud.setDestroyUnreferencedDisks("false");
         cloud.setConfigManaged(true);
         j.jenkins.clouds.add(cloud);
@@ -671,6 +688,9 @@ class ProxmoxCloudTest {
         HtmlPage page = wc.goTo(cloud.getUrl() + "configure");
         String html = page.getWebResponse().getContentAsString();
 
+        HtmlCheckBoxInput noDelay = page.querySelector("input[name='_.noDelayProvisioning']");
+        assertTrue(noDelay.isDisabled());
+        assertTrue(noDelay.isChecked());
         HtmlCheckBoxInput scan = page.querySelector("input[name='_.destroyUnreferencedDisks']");
         assertTrue(scan.isDisabled());
         assertFalse(scan.isChecked());
