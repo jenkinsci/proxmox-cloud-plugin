@@ -474,11 +474,13 @@ template.
 
 ### Instance caps
 
-Caps apply at two levels. Each **template** has its own `Instance Cap`, and the **cloud** has an
-overall `Instance Cap` across all of its templates. Provisioning fills concurrently up to whichever
-limit binds first. Dead nodes (a channel offline beyond the grace period, or a node whose VM is
-gone) are excluded from cap accounting, so they cannot hold a cap slot and block a healthy
-replacement.
+Each **template** has an `Instance Cap`. The **cloud** cap applies across all its templates.
+Both limits count VMs. For example, three queued tasks need two VMs with two executors each.
+
+Queue requests and warm-pool checks share the available slots. A launch occupies a slot from
+planning through registration, including while the VM is waiting for Jenkins to add the agent.
+Manual launches can exceed either cap and count toward subsequent automatic requests. A node
+whose VM is gone or whose channel has been offline beyond the grace period frees its slot.
 
 ### Idle termination
 

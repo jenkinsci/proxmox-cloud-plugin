@@ -405,21 +405,15 @@ public class ProxmoxConfigLoader {
     }
 
     public void persistJenkinsChanges(List<ProxmoxCloud> clouds, Jenkins jenkins) {
+        // Removing a cloud even briefly can make Jenkins trim a label and its pending launches.
+        List<Cloud> updated = new ArrayList<>(jenkins.clouds.toList());
         for (ProxmoxCloud cloud : clouds) {
-            String name = cloud.name;
-            Cloud existing = jenkins.getCloud(name);
-            if (existing != null) {
-                LOGGER.fine("Removing existing cloud config: " + name);
-                jenkins.clouds.remove(existing);
-            } else {
-                LOGGER.fine("No existing cloud config found for: " + name);
-            }
-            LOGGER.fine("Adding cloud config: " + name);
-            jenkins.clouds.add(cloud);
+            updated.removeIf(existing -> existing.name.equals(cloud.name));
+            updated.add(cloud);
         }
 
         try {
-            jenkins.save();
+            jenkins.clouds.replaceBy(updated);
             LOGGER.fine("Jenkins configuration saved successfully");
         } catch (IOException e) {
             throw new RuntimeException("Failed to save Jenkins configuration", e);
