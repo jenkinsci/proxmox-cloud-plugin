@@ -96,6 +96,10 @@
                       checkMessage="Start VM ID must be >= 0"/>
         </f:entry>
 
+        <f:entry title="Destroy Unreferenced Disks" field="destroyUnreferencedDisks">
+            <f:checkbox default="true"/>
+        </f:entry>
+
         <f:optionalBlock title="Cleanup Orphaned Agents" field="cleanupOrphanedAgents"
                          inline="true" checked="${instance.cleanupOrphanedAgents}">
             <f:entry title="Orphan Cleanup Period (seconds)" field="orphanCleanupPeriodSeconds">

@@ -12,6 +12,7 @@ import hudson.model.Queue;
 import hudson.model.TaskListener;
 import hudson.slaves.JNLPLauncher;
 import hudson.util.Secret;
+import org.jenkinsci.plugins.proxmox.api.ProxmoxTaskFailedException;
 import org.jenkinsci.plugins.proxmox.config.JavaDistribution;
 import org.jenkinsci.plugins.proxmox.config.ProxmoxTokenCredentialsImpl;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -43,6 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProxmoxAgentTerminateTest {
 
     private static final String VM = "/api2/json/nodes/pve1/qemu/305";
+    private static final String PURGE = VM + "?purge=1";
+    private static final String PURGE_AND_SCAN = PURGE + "&destroy-unreferenced-disks=1";
     private final CountDownLatch shutdownStarted = new CountDownLatch(1);
     private final CountDownLatch finishShutdown = new CountDownLatch(1);
 
@@ -108,14 +113,38 @@ class ProxmoxAgentTerminateTest {
         stubTaskPolling();
     }
 
+    private ProxmoxAgent registerAgent() throws Exception {
+        ProxmoxAgent agent = newAgent(305);
+        agent.setLauncher(new JNLPLauncher());
+        j.jenkins.addNode(agent);
+        return agent;
+    }
+
+    @Test
+    void rbdListingFailureRequiresExplicitScanOptOut() throws Exception {
+        stubOwnedVm();
+        String error = "rbd error: rbd: listing images failed: (2) No such file or directory";
+        stubFor(delete(urlEqualTo(PURGE_AND_SCAN)).willReturn(okJson("{\"data\":\"UPID:rbd\"}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/tasks/UPID%3Arbd/status"))
+                .willReturn(okJson("{\"data\":{\"status\":\"stopped\",\"exitstatus\":\"" + error + "\"}}")));
+
+        IOException failure = assertThrows(IOException.class, registerAgent()::terminate);
+        assertEquals(error, assertInstanceOf(ProxmoxTaskFailedException.class, failure.getCause()).getExitStatus());
+        verify(1, deleteRequestedFor(urlEqualTo(PURGE_AND_SCAN)));
+        verify(1, deleteRequestedFor(urlPathEqualTo(VM))); // No automatic retry with weaker cleanup.
+
+        cloud.setDestroyUnreferencedDisks("false");
+        registerAgent().terminate();
+        verify(1, deleteRequestedFor(urlEqualTo(PURGE)));
+        verify(2, deleteRequestedFor(urlPathEqualTo(VM)));
+    }
+
     @Test
     void failedShutdownStillFallsBackToOneStop() throws Exception {
         stubOwnedVm();
         stubFor(post(urlEqualTo(VM + "/status/shutdown")).willReturn(serverError()));
         stubFor(post(urlEqualTo(VM + "/status/stop")).willReturn(okJson("{\"data\":\"UPID:stop\"}")));
-        ProxmoxAgent agent = newAgent(305);
-        agent.setLauncher(new JNLPLauncher());
-        j.jenkins.addNode(agent);
+        ProxmoxAgent agent = registerAgent();
 
         agent.terminate();
 
@@ -129,10 +158,9 @@ class ProxmoxAgentTerminateTest {
     void failedDestroyLeavesTheOrphanAvailableForRetry() throws Exception {
         stubOwnedVm();
         stubFor(delete(urlPathEqualTo(VM)).willReturn(serverError()));
+        cloud.setDestroyUnreferencedDisks("false");
         cloud.setTemplates(List.of(new ProxmoxTemplate("test-template", "pve1", 9000, "linux", 1)));
-        ProxmoxAgent agent = newAgent(305);
-        agent.setLauncher(new JNLPLauncher());
-        j.jenkins.addNode(agent);
+        ProxmoxAgent agent = registerAgent();
 
         assertThrows(IOException.class, agent::terminate);
         assertNull(j.jenkins.getNode(agent.getNodeName()));
@@ -144,6 +172,7 @@ class ProxmoxAgentTerminateTest {
         stubFor(delete(urlPathEqualTo(VM)).willReturn(okJson("{\"data\":\"UPID:retry\"}")));
         new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
         verify(2, deleteRequestedFor(urlPathEqualTo(VM)));
+        verify(2, deleteRequestedFor(urlEqualTo(PURGE)));
         verify(1, getRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/tasks/UPID%3Aretry/status")));
     }
 
@@ -207,6 +236,7 @@ class ProxmoxAgentTerminateTest {
 
     @Test
     void skipsDestroyWhenVmIdHasBeenReused() throws Exception {
+        cloud.setDestroyUnreferencedDisks("false");
         // The id now hosts a VM that is not ours -> must not be destroyed.
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu/305/config"))
                 .willReturn(okJson("{\"data\":{\"description\":\"someone else's VM\"}}")));
@@ -218,6 +248,7 @@ class ProxmoxAgentTerminateTest {
 
     @Test
     void treatsAlreadyGoneVmAsDestroyed() throws Exception {
+        cloud.setDestroyUnreferencedDisks("false");
         // A duplicate terminate finds the VM gone (404 on the config read) -> no-op, no exception.
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu/305/config"))
                 .willReturn(aResponse().withStatus(404).withBody("{\"data\":null}")));

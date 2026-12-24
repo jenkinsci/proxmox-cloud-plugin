@@ -16,7 +16,13 @@ import hudson.slaves.OfflineCause;
 import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
 import hudson.util.Secret;
+import io.jenkins.plugins.casc.ConfigurationAsCode;
+import io.jenkins.plugins.casc.ConfigurationContext;
+import io.jenkins.plugins.casc.ConfiguratorException;
+import io.jenkins.plugins.casc.ConfiguratorRegistry;
+import io.jenkins.plugins.casc.misc.Util;
 import jenkins.model.Jenkins;
+import org.htmlunit.html.HtmlCheckBoxInput;
 import org.htmlunit.html.HtmlPage;
 import org.jenkinsci.plugins.cloudstats.CloudStatistics;
 import org.jenkinsci.plugins.cloudstats.ProvisioningActivity;
@@ -31,6 +37,7 @@ import org.jenkinsci.plugins.proxmox.api.model.VmConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
@@ -39,6 +46,8 @@ import org.springframework.security.access.AccessDeniedException;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -119,6 +128,77 @@ class ProxmoxCloudTest {
 
         Cloud.CloudState state = new Cloud.CloudState(Label.get("linux"), 0);
         assertFalse(cloud.canProvision(state));
+    }
+
+    @Test
+    void diskScanDefaultsOnForNewAndLegacyClouds() {
+        assertTrue(new ProxmoxCloud("new").isDestroyUnreferencedDisks());
+        ProxmoxCloud legacy = (ProxmoxCloud) Jenkins.XSTREAM2.fromXML("""
+                <org.jenkinsci.plugins.proxmox.ProxmoxCloud>
+                  <name>legacy</name>
+                </org.jenkinsci.plugins.proxmox.ProxmoxCloud>
+                """);
+        assertTrue(legacy.isDestroyUnreferencedDisks());
+    }
+
+    @Test
+    void diskScanCanBeDisabledPerCloudInConfigurationAsCode(@TempDir Path dir) throws Exception {
+        Path yaml = Files.writeString(dir.resolve("clouds.yaml"), """
+                jenkins:
+                  clouds:
+                    - proxmox:
+                        name: legacy
+                    - proxmox:
+                        name: skip-scan
+                        destroyUnreferencedDisks: false
+                    - proxmox:
+                        name: scan
+                        destroyUnreferencedDisks: true
+                """);
+        ConfigurationAsCode.get().configure(yaml.toString());
+
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("legacy")).isDestroyUnreferencedDisks());
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("skip-scan")).isDestroyUnreferencedDisks());
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("scan")).isDestroyUnreferencedDisks());
+
+        var context = new ConfigurationContext(ConfiguratorRegistry.get());
+        var exported = Util.getJenkinsRoot(context).get("clouds").asSequence();
+        var optOut = exported.get(1).asMapping().get("proxmox").asMapping();
+        assertEquals("skip-scan", optOut.get("name").asScalar().getValue());
+        assertEquals("false", optOut.get("destroyUnreferencedDisks").asScalar().getValue());
+    }
+
+    @Test
+    void diskScanRejectsTyposInConfigurationAsCode(@TempDir Path dir) throws IOException {
+        Path yaml = Files.writeString(dir.resolve("clouds.yaml"), """
+                jenkins:
+                  clouds:
+                    - proxmox:
+                        name: typo
+                        destroyUnreferencedDisks: flase
+                """);
+        assertThrows(ConfiguratorException.class, () -> ConfigurationAsCode.get().configure(yaml.toString()));
+        assertNull(j.jenkins.getCloud("typo"));
+    }
+
+    @Test
+    void diskScanFormPersistsIndependentlyOfOrphanCleanup() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        j.jenkins.clouds.add(cloud);
+        JenkinsRule.WebClient wc = j.createWebClient();
+        wc.getOptions().setThrowExceptionOnScriptError(false);
+        for (boolean enabled : new boolean[]{false, true}) {
+            HtmlPage page = wc.goTo(cloud.getUrl() + "configure");
+            HtmlCheckBoxInput scan = page.querySelector("input[name='_.destroyUnreferencedDisks']");
+            assertEquals(!enabled, scan.isChecked());
+            assertFalse(scan.isDisabled());
+            scan.setChecked(enabled);
+            j.submit(page.getFormByName("config"));
+            j.jenkins.reload();
+            cloud = (ProxmoxCloud) j.jenkins.getCloud("test-cloud");
+            assertEquals(enabled, cloud.isDestroyUnreferencedDisks());
+            assertFalse(cloud.isCleanupOrphanedAgents());
+        }
     }
 
     @Test
@@ -394,6 +474,7 @@ class ProxmoxCloudTest {
     @Test
     void copyTemplateControlHiddenInReadOnlyMode() throws Exception {
         ProxmoxCloud cloud = createTestCloud();
+        cloud.setDestroyUnreferencedDisks("false");
         cloud.setConfigManaged(true);
         j.jenkins.clouds.add(cloud);
         ProxmoxCloudConfigSync.get().setAllowManualChanges(false);
@@ -405,6 +486,9 @@ class ProxmoxCloudTest {
         HtmlPage page = wc.goTo(cloud.getUrl() + "configure");
         String html = page.getWebResponse().getContentAsString();
 
+        HtmlCheckBoxInput scan = page.querySelector("input[name='_.destroyUnreferencedDisks']");
+        assertTrue(scan.isDisabled());
+        assertFalse(scan.isChecked());
         assertFalse(html.contains("proxmox-copy-template-button"),
                 "Copy Template control must not render in read-only mode");
         assertFalse(html.contains("proxmox-cluster-topology"),

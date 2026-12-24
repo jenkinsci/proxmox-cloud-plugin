@@ -196,10 +196,18 @@ public class ProxmoxClient {
                 Map.of("timeout", String.valueOf(timeout)));
     }
 
+    /** Preserve the original API, where purging also requested a scan for unreferenced disks. */
     public String destroyVm(String node, int vmId, boolean purge) {
+        return destroyVm(node, vmId, purge, purge);
+    }
+
+    public String destroyVm(String node, int vmId, boolean purge, boolean destroyUnreferencedDisks) {
         String path = "/api2/json/nodes/" + node + "/qemu/" + vmId;
         if (purge) {
-            path += "?purge=1&destroy-unreferenced-disks=1";
+            path += "?purge=1";
+        }
+        if (destroyUnreferencedDisks) {
+            path += (purge ? "&" : "?") + "destroy-unreferenced-disks=1";
         }
         return delete(path);
     }

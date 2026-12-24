@@ -68,6 +68,7 @@ public class ProxmoxCloud extends Cloud {
     private int instanceCap;
     private int operationTimeout = 300;
     private int startVmId;
+    private Boolean destroyUnreferencedDisks;
     private boolean cleanupOrphanedAgents;
     private int orphanCleanupGracePeriodSeconds = 300;
     private int orphanCleanupPeriodSeconds = 600;
@@ -493,6 +494,8 @@ public class ProxmoxCloud extends Cloud {
     public int getInstanceCap() { return instanceCap; }
     public int getOperationTimeout() { return operationTimeout; }
     public int getStartVmId() { return startVmId; }
+    // Older clouds have no stored value and have always requested the disk scan.
+    public boolean isDestroyUnreferencedDisks() { return !Boolean.FALSE.equals(destroyUnreferencedDisks); }
     public int getOrphanCleanupGracePeriodSeconds() { return orphanCleanupGracePeriodSeconds; }
     public int getOrphanCleanupPeriodSeconds() { return orphanCleanupPeriodSeconds; }
     public boolean isCleanupOrphanedAgents() { return cleanupOrphanedAgents; }
@@ -537,6 +540,13 @@ public class ProxmoxCloud extends Cloud {
     @DataBoundSetter public void setStartVmId(int v) {
         if (v < 0) throw new IllegalArgumentException("Start VM ID must be non-negative");
         this.startVmId = v;
+    }
+    // Bind the scalar before JCasC's boolean converter can turn a typo into an opt-out.
+    @DataBoundSetter public void setDestroyUnreferencedDisks(String value) {
+        if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+            throw new IllegalArgumentException("destroyUnreferencedDisks must be true or false");
+        }
+        this.destroyUnreferencedDisks = Boolean.valueOf(value);
     }
     @DataBoundSetter public void setCleanupOrphanedAgents(boolean v) { this.cleanupOrphanedAgents = v; }
     @DataBoundSetter public void setOrphanCleanupGracePeriodSeconds(int v) {

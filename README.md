@@ -246,8 +246,8 @@ Go to **Manage Jenkins → Clouds → New cloud → Proxmox VE**.
 
 Click **Test Connection**; it should report the Proxmox VE version.
 
-Under cloud **Advanced** you can also set the per-cloud **Instance Cap**, **Operation Timeout**,
-**Start VM ID**, and the **Cleanup Orphaned Agents** options. These are covered in
+Cloud **Advanced** settings include **Instance Cap**, **Operation Timeout**, **Start VM ID**,
+**Destroy Unreferenced Disks**, and **Cleanup Orphaned Agents**. See
 [Agent lifecycle and scaling](#agent-lifecycle-and-scaling).
 
 #### Template settings
@@ -505,6 +505,22 @@ termination, so warm agents are only removed when `Idle Termination` is greater 
 lifecycle settings are baked in per agent at provision time, set the template's idle timeout before
 provisioning the pool.
 
+### Disk cleanup when deleting VMs
+
+**Destroy Unreferenced Disks** is enabled by default, including on existing clouds. When an
+agent terminates or orphan cleanup deletes a VM, Proxmox scans all enabled storage on the node
+for additional disks with that VM ID and deletes them.
+
+If listing an unrelated storage pool blocks deletion, clear this option under cloud **Advanced**.
+For Git config sync, set `destroyUnreferencedDisks: false`. For Jenkins Configuration as Code
+(JCasC), use `destroyUnreferencedDisks: "false"` to match its string schema.
+
+Disabling the scan omits `destroy-unreferenced-disks=1` from the
+[Proxmox DELETE request](https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/qemu/{vmid}).
+Unreferenced disks can then remain on storage. Both modes keep `purge=1` and remove disks
+owned by the VM and listed in its configuration. Failures on storage the VM uses can still
+prevent deletion.
+
 ### Orphan and dead-node cleanup
 
 Enable **Cleanup Orphaned Agents** on the cloud to run a background reconciler. Each pass:
@@ -597,6 +613,7 @@ cloudDefaults:
   instanceCap: 20                       # cloud-wide cap across all templates
   operationTimeoutSec: 300
   startVmId: 500                        # clone IDs start here
+  destroyUnreferencedDisks: true
   cleanupOrphanedAgents: true
   orphanCleanupPeriodSeconds: 600
   orphanCleanupGracePeriodSeconds: 300
@@ -692,8 +709,8 @@ agentConfigurations:
 ```
 
 Recognised cloud keys: `name`, `apiUrl`, `credentialsId`, `ignoreSslErrors`, `instanceCap`,
-`operationTimeoutSec`, `startVmId`, `cleanupOrphanedAgents`, `orphanCleanupPeriodSeconds`,
-`orphanCleanupGracePeriodSeconds`.
+`operationTimeoutSec`, `startVmId`, `destroyUnreferencedDisks`, `cleanupOrphanedAgents`,
+`orphanCleanupPeriodSeconds`, `orphanCleanupGracePeriodSeconds`.
 
 Recognised agent keys: `node`, `targetNodes`, `templateLocation`, `name`, `templateVmId`,
 `templateSelectionMode`, `templateNameRegex`, `templateTag`, `templateTags`, `templateTagMatchMode`, `cloneTags`, `labelString`, `numExecutors`,
