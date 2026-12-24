@@ -6,6 +6,8 @@ import org.jenkinsci.plugins.proxmox.api.model.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 
@@ -155,12 +157,28 @@ class ProxmoxClientTest {
     }
 
     @Test
-    void testDestroyVm() {
-        stubFor(delete(urlPathEqualTo("/api2/json/nodes/pve1/qemu/300"))
-                .willReturn(okJson("{\"data\":\"UPID:pve1:00001234:destroy\"}")));
+    void legacyDestroyVmPreservesBothPurgeModes() {
+        String path = "/api2/json/nodes/pve1/qemu/300";
+        stubFor(delete(urlEqualTo(path)).willReturn(okJson("{\"data\":\"UPID:plain\"}")));
+        stubFor(delete(urlEqualTo(path + "?purge=1&destroy-unreferenced-disks=1"))
+                .willReturn(okJson("{\"data\":\"UPID:purge\"}")));
 
-        String upid = client.destroyVm("pve1", 300, true);
-        assertNotNull(upid);
+        assertEquals("UPID:plain", client.destroyVm("pve1", 300, false));
+        assertEquals("UPID:purge", client.destroyVm("pve1", 300, true));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "false, false, ''",
+            "false, true,  ?destroy-unreferenced-disks=1",
+            "true,  false, ?purge=1",
+            "true,  true,  ?purge=1&destroy-unreferenced-disks=1"
+    })
+    void destroyVmSeparatesPurgeFromDiskScan(boolean purge, boolean scan, String query) {
+        stubFor(delete(urlEqualTo("/api2/json/nodes/pve1/qemu/300" + query))
+                .willReturn(okJson("{\"data\":\"UPID:destroy\"}")));
+
+        assertEquals("UPID:destroy", client.destroyVm("pve1", 300, purge, scan));
     }
 
     @Test

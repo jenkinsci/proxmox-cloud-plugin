@@ -186,6 +186,9 @@ public class ProxmoxConfigLoader {
         if (configMap.containsKey("startVmId")) {
             cloud.setStartVmId(getInt(configMap, "startVmId", 0));
         }
+        if (configMap.containsKey("destroyUnreferencedDisks")) {
+            cloud.setDestroyUnreferencedDisks(String.valueOf(configMap.get("destroyUnreferencedDisks")));
+        }
         if (configMap.containsKey("cleanupOrphanedAgents")) {
             cloud.setCleanupOrphanedAgents(getBool(configMap, "cleanupOrphanedAgents", false));
         }

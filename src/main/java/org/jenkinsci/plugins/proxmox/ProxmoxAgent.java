@@ -170,7 +170,7 @@ public class ProxmoxAgent extends AbstractCloudSlave implements TrackedItem {
                 client.waitForTask(proxmoxNode, upid, 60);
             }
 
-            String upid = client.destroyVm(proxmoxNode, vmId, true);
+            String upid = client.destroyVm(proxmoxNode, vmId, true, cloud.isDestroyUnreferencedDisks());
             client.waitForTask(proxmoxNode, upid, cloud.getOperationTimeout());
             LOGGER.fine("VM " + vmId + " destroyed on " + proxmoxNode);
         } catch (ProxmoxException e) {

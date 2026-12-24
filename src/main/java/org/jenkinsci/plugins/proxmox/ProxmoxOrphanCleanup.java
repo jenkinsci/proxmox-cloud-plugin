@@ -368,7 +368,7 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
             } catch (ProxmoxException e) {
                 LOGGER.log(Level.FINE, "Stop failed (VM may already be stopped)", e);
             }
-            String upid = client.destroyVm(nodeName, vmId, true);
+            String upid = client.destroyVm(nodeName, vmId, true, cloud.isDestroyUnreferencedDisks());
             client.waitForTask(nodeName, upid, cloud.getOperationTimeout());
         } catch (ProxmoxException e) {
             if (ProxmoxVms.isAlreadyGone(e)) {

@@ -256,6 +256,7 @@ class ProxmoxConfigLoaderTest {
         assertEquals(0, cloud.getInstanceCap());
         assertEquals(300, cloud.getOperationTimeout());
         assertEquals(0, cloud.getStartVmId());
+        assertTrue(cloud.isDestroyUnreferencedDisks());
         assertFalse(cloud.isCleanupOrphanedAgents());
         assertEquals(300, cloud.getOrphanCleanupGracePeriodSeconds());
     }
@@ -665,6 +666,50 @@ class ProxmoxConfigLoaderTest {
         ProxmoxCloud cloud = (ProxmoxCloud) jenkins.getCloud("Test Proxmox Cloud");
         assertNotNull(cloud);
         assertEquals(2, cloud.getTemplates().size());
+    }
+
+    @Test
+    void diskCleanupInheritsCloudDefaultsAndResetsOnResync() {
+        Map<String, Object> initial = new Yaml().load("""
+                cloudDefaults: {destroyUnreferencedDisks: false}
+                cloudConfigurations:
+                  primary: {name: primary}
+                  secondary: {name: secondary, destroyUnreferencedDisks: true}
+                """);
+        var result = loader.processYamlAndPersistConfig(initial, j.jenkins);
+        assertTrue(result.isSuccess(), result.getSummary());
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("primary")).isDestroyUnreferencedDisks());
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("secondary")).isDestroyUnreferencedDisks());
+
+        Map<String, Object> updated = new Yaml().load("""
+                cloudConfigurations:
+                  primary: {name: primary}
+                  secondary: {name: secondary, destroyUnreferencedDisks: 'False'}
+                """);
+        result = loader.processYamlAndPersistConfig(updated, j.jenkins);
+        assertTrue(result.isSuccess(), result.getSummary());
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("primary")).isDestroyUnreferencedDisks());
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("secondary")).isDestroyUnreferencedDisks());
+    }
+
+    @Test
+    void invalidDiskCleanupSettingLeavesExistingCloudsUntouched() {
+        ProxmoxCloud existing = new ProxmoxCloud("primary");
+        j.jenkins.clouds.add(existing);
+        for (String value : List.of("flase", "null", "''", "0", "[false]", "{enabled: false}")) {
+            Map<String, Object> yaml = new Yaml().load("""
+                    cloudConfigurations:
+                      primary: {name: primary, destroyUnreferencedDisks: false}
+                      secondary: {name: secondary, destroyUnreferencedDisks: %s}
+                    """.formatted(value));
+            var result = loader.processYamlAndPersistConfig(yaml, j.jenkins);
+            assertFalse(result.isSuccess(), value);
+            assertTrue(result.errors().get(0).contains("destroyUnreferencedDisks must be true or false"), value);
+            assertEquals(0, result.cloudsConfigured());
+            assertSame(existing, j.jenkins.getCloud("primary"));
+            assertTrue(existing.isDestroyUnreferencedDisks());
+            assertNull(j.jenkins.getCloud("secondary"));
+        }
     }
 
     @Test

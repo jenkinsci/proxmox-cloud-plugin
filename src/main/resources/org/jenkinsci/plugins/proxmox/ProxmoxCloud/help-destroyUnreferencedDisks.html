@@ -1,0 +1,9 @@
+<div>
+    By default, Proxmox scans all enabled storage on the node and deletes unreferenced disks
+    with the agent's VM ID. This applies to agent termination and orphan cleanup.
+    <p>
+        Clear this option if a listing failure on unrelated storage blocks deletion. Proxmox still
+        purges VM references and deletes disks owned by the VM and listed in its configuration.
+        Unreferenced disks may remain. Failures on storage the VM uses can still block deletion.
+    </p>
+</div>

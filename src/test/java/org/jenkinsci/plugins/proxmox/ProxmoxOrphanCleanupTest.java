@@ -204,6 +204,7 @@ class ProxmoxOrphanCleanupTest {
     @Test
     void cleanup_removesNodeWhoseVmVanished_andKeepsLiveNode() throws Exception {
         ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setDestroyUnreferencedDisks("false");
         j.jenkins.addNode(newAgent("agent-live", "pve1", 300));
         ProxmoxAgent dead = newAgent("agent-dead", "pve1", 301);
         backdateCreatedAt(dead, 3_600_000L); // older than the 600s grace
@@ -219,6 +220,7 @@ class ProxmoxOrphanCleanupTest {
 
         assertNotNull(j.jenkins.getNode("agent-live"), "agent whose VM still runs must be retained");
         assertNull(j.jenkins.getNode("agent-dead"), "agent whose backing VM vanished must be removed");
+        verify(0, deleteRequestedFor(anyUrl()));
     }
 
     @Test
@@ -274,13 +276,14 @@ class ProxmoxOrphanCleanupTest {
         // An interrupted cleanup that left the node registered must allow another attempt.
         cleanup.cleanupCloud(cloud, j.jenkins);
         verify(1, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303/status/stop")));
-        verify(1, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303")));
+        verify(1, deleteRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303?purge=1&destroy-unreferenced-disks=1")));
         assertNull(j.jenkins.getNode(agent.getNodeName()));
     }
 
     @Test
     void cleanup_destroysStoppedVm_andRemovesNode() throws Exception {
         ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setDestroyUnreferencedDisks("false");
         ProxmoxAgent stopped = newAgent("agent-stopped", "pve1", 303);
         backdateCreatedAt(stopped, 3_600_000L);
         j.jenkins.addNode(stopped);
@@ -289,13 +292,14 @@ class ProxmoxOrphanCleanupTest {
 
         new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
 
-        verify(deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303")));
+        verify(1, deleteRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303?purge=1")));
         assertNull(j.jenkins.getNode("agent-stopped"), "agent with a stopped VM must be removed");
     }
 
     @Test
     void cleanup_destroysOnlyOrphanedManagedVms() throws Exception {
         ProxmoxCloud cloud = cloudPointingAtWireMock();
+        cloud.setDestroyUnreferencedDisks("false");
         // No Jenkins agents registered, so every non-template VM is "unknown"; only the one carrying
         // our marker should be destroyed. Validates the orphaned-VM pass survived the refactor.
         stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu"))
@@ -317,7 +321,7 @@ class ProxmoxOrphanCleanupTest {
 
         new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
 
-        verify(deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/400")));
+        verify(1, deleteRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/400?purge=1")));
         verify(0, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/401")));
         verify(0, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/9000")));
     }
@@ -359,7 +363,7 @@ class ProxmoxOrphanCleanupTest {
 
         new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
 
-        verify(deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/411")));
+        verify(1, deleteRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/411?purge=1&destroy-unreferenced-disks=1")));
     }
 
     @Test
