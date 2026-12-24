@@ -20,6 +20,8 @@ import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
@@ -27,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -232,6 +236,48 @@ class ProxmoxOrphanCleanupTest {
         verify(getRequestedFor(urlEqualTo("/api2/json/nodes/pve2/qemu")));
     }
 
+    private void stubManagedVm303(String status) {
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu"))
+                .willReturn(okJson("{\"data\":[{\"vmid\":303,\"status\":\"" + status + "\",\"template\":0}]}")));
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu/303/config"))
+                .willReturn(okJson("{\"data\":{\"description\":\"jenkins-managed;cloud:test-cloud\"}}")));
+        stubFor(post(urlEqualTo("/api2/json/nodes/pve1/qemu/303/status/stop"))
+                .willReturn(okJson("{\"data\":\"UPID:stop\"}")));
+        stubFor(delete(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303"))
+                .willReturn(okJson("{\"data\":\"UPID:destroy\"}")));
+        stubFor(get(urlPathMatching("/api2/json/nodes/pve1/tasks/.*"))
+                .willReturn(okJson("{\"data\":{\"status\":\"stopped\",\"exitstatus\":\"OK\"}}")));
+    }
+
+    @Test
+    void cleanupDefersAnOfflineAgentUntilTerminationReleasesIt() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        ProxmoxAgent agent = newAgent("agent-offline", "pve1", 303);
+        backdateCreatedAt(agent, 3_600_000L);
+        j.jenkins.addNode(agent);
+        // This cloud is deliberately absent from Jenkins. Let the initial failed launch settle.
+        assertThrows(ExecutionException.class, () -> agent.toComputer().connect(false).get(10, TimeUnit.SECONDS));
+        agent.toComputer().setOfflineCause(null); // Never connected, so the grace period starts at creation.
+        stubManagedVm303("running");
+
+        ProxmoxOrphanCleanup cleanup = new ProxmoxOrphanCleanup();
+        assertTrue(agent.tryBeginTermination());
+        try {
+            cleanup.cleanupCloud(cloud, j.jenkins);
+            assertSame(agent, j.jenkins.getNode(agent.getNodeName()));
+            verify(0, getRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303/config")));
+            verify(0, postRequestedFor(anyUrl()));
+            verify(0, deleteRequestedFor(anyUrl()));
+        } finally {
+            agent.endTermination();
+        }
+        // An interrupted cleanup that left the node registered must allow another attempt.
+        cleanup.cleanupCloud(cloud, j.jenkins);
+        verify(1, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/303/status/stop")));
+        verify(1, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303")));
+        assertNull(j.jenkins.getNode(agent.getNodeName()));
+    }
+
     @Test
     void cleanup_destroysStoppedVm_andRemovesNode() throws Exception {
         ProxmoxCloud cloud = cloudPointingAtWireMock();
@@ -239,20 +285,7 @@ class ProxmoxOrphanCleanupTest {
         backdateCreatedAt(stopped, 3_600_000L);
         j.jenkins.addNode(stopped);
 
-        // VM 303 exists but is stopped -> must be destroyed, then the node removed.
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu"))
-                .willReturn(okJson("{\"data\":[" +
-                        "{\"vmid\":303,\"name\":\"agent-stopped\",\"status\":\"stopped\",\"template\":0}" +
-                        "]}")));
-        // Ownership is verified before destroy: the VM still carries our marker, so destroy proceeds.
-        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu/303/config"))
-                .willReturn(okJson("{\"data\":{\"description\":\"jenkins-managed;cloud:test-cloud\"}}")));
-        stubFor(post(urlEqualTo("/api2/json/nodes/pve1/qemu/303/status/stop"))
-                .willReturn(okJson("{\"data\":\"UPID:pve1:stop\"}")));
-        stubFor(delete(urlPathEqualTo("/api2/json/nodes/pve1/qemu/303"))
-                .willReturn(okJson("{\"data\":\"UPID:pve1:destroy\"}")));
-        stubFor(get(urlPathMatching("/api2/json/nodes/pve1/tasks/.*"))
-                .willReturn(okJson("{\"data\":{\"status\":\"stopped\",\"exitstatus\":\"OK\"}}")));
+        stubManagedVm303("stopped");
 
         new ProxmoxOrphanCleanup().cleanupCloud(cloud, j.jenkins);
 

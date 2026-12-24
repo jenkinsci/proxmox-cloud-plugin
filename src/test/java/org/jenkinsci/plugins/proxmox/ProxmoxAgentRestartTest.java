@@ -59,6 +59,9 @@ class ProxmoxAgentRestartTest {
             agent.incrementUses();
             r.jenkins.addNode(agent);
             assertNotNull(r.jenkins.getNode("restart-agent"));
+            // A controller restart during teardown must not leave a permanent claim on disk.
+            assertTrue(agent.tryBeginTermination());
+            r.jenkins.updateNode(agent);
         });
 
         session.then(r -> {
@@ -70,6 +73,8 @@ class ProxmoxAgentRestartTest {
             assertEquals("pve1", agent.getProxmoxNode());
             assertEquals("test-cloud", agent.getCloudName());
             assertEquals(2, agent.getTotalUses());
+            assertTrue(agent.tryBeginTermination());
+            agent.endTermination();
         });
     }
 

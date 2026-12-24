@@ -42,6 +42,7 @@ import java.lang.reflect.Field;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
@@ -857,6 +858,46 @@ class ProxmoxCloudTest {
         // future.get() throws -> the onFailure branch runs, no node is added.
         assertEquals(0, cloud.provisionForMinimum(template, 1));
         assertNull(j.jenkins.getNode("jenkins-agent-300"));
+    }
+
+    @Test
+    void completedBuildReplacesAnExhaustedWarmAgentOnce() throws Exception {
+        ProxmoxCloud cloud = cloudPointingAtWireMock();
+        j.jenkins.clouds.add(cloud);
+        String remoteFs = j.jenkins.getRootDir().toPath().resolve("warm-agent").toString();
+        ProxmoxAgent agent = new ProxmoxAgent("warm-agent", remoteFs, 2, Node.Mode.EXCLUSIVE, "linux",
+                null, "test-cloud", "warm", "pve1", 301, 10, 1, null);
+        agent.setLauncher(j.createComputerLauncher(null));
+        j.jenkins.addNode(agent);
+        agent.toComputer().connect(false).get(30, TimeUnit.SECONDS);
+
+        stubProvisionSequence(302);
+        stubFor(get(urlEqualTo("/api2/json/nodes/pve1/qemu/301/config"))
+                .willReturn(okJson("{\"data\":{\"description\":\"jenkins-managed;cloud:test-cloud\"}}")));
+        stubFor(post(urlEqualTo("/api2/json/nodes/pve1/qemu/301/status/shutdown"))
+                .willReturn(okJson("{\"data\":\"UPID:shutdown\"}")));
+        stubFor(delete(urlPathEqualTo("/api2/json/nodes/pve1/qemu/301"))
+                .willReturn(okJson("{\"data\":\"UPID:destroy\"}")));
+        ProxmoxTemplate template = new ProxmoxTemplate("warm", "pve1", 9000, "linux", 2);
+        template.setInstanceMin(1);
+        template.setInstanceCap(1);
+        template.setIpConfig("ip=192.0.2.1/24");
+        template.setStartupWaitSeconds(1);
+        cloud.setTemplates(List.of(template));
+
+        // Pin the job to this node so the queue cannot provision the replacement itself.
+        var job = j.createFreeStyleProject();
+        job.setAssignedLabel(agent.getSelfLabel());
+        j.buildAndAssertSuccess(job);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (j.jenkins.getNode("jenkins-agent-302") == null && System.nanoTime() < deadline) {
+            Thread.sleep(25);
+        }
+        assertEquals(1, agent.getTotalUses());
+        assertNull(j.jenkins.getNode("warm-agent"));
+        assertNotNull(j.jenkins.getNode("jenkins-agent-302"));
+        verify(1, deleteRequestedFor(urlPathEqualTo("/api2/json/nodes/pve1/qemu/301")));
+        verify(1, postRequestedFor(urlEqualTo("/api2/json/nodes/pve1/qemu/9000/clone")));
     }
 
     @Test

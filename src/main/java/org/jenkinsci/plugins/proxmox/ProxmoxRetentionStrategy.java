@@ -48,9 +48,6 @@ public class ProxmoxRetentionStrategy extends RetentionStrategy<ProxmoxComputer>
             LOGGER.fine("Agent " + c.getName() + " reached max uses (" + agent.getMaxTotalUses()
                     + ") and is idle, terminating");
             terminate(agent);
-            // A used-up warm-pool agent has just been recycled; restore the minimum promptly rather
-            // than waiting for the next periodic top-up (mirrors EC2's taskAccepted maxTotalUses path).
-            ProxmoxMinimumInstances.scheduleCheck();
             return 1;
         }
 
