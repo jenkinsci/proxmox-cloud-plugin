@@ -246,8 +246,9 @@ Go to **Manage Jenkins → Clouds → New cloud → Proxmox VE**.
 
 Click **Test Connection**; it should report the Proxmox VE version.
 
-Cloud **Advanced** settings include **Instance Cap**, **Operation Timeout**, **Start VM ID**,
-**Destroy Unreferenced Disks**, and **Cleanup Orphaned Agents**. See
+Cloud **Advanced** settings include **Instance Cap**, **No delay provisioning**,
+**Operation Timeout**, **Start VM ID**, **Destroy Unreferenced Disks**, and
+**Cleanup Orphaned Agents**. See
 [Agent lifecycle and scaling](#agent-lifecycle-and-scaling).
 
 #### Template settings
@@ -482,6 +483,22 @@ planning through registration, including while the VM is waiting for Jenkins to 
 Manual launches can exceed either cap and count toward subsequent automatic requests. A node
 whose VM is gone or whose channel has been offline beyond the grace period frees its slot.
 
+### No delay provisioning
+
+By default, Jenkins smooths queue demand and executor availability over time. Enable
+**No delay provisioning** under cloud **Advanced** to use the current queue at the next
+provisioning review. For each matching label, the plugin subtracts available, connecting
+and already planned executors from the number of buildable tasks. It requests the remaining
+capacity in one batch, subject to both instance caps. An earlier cloud that can serve the
+label retains priority.
+
+For example, if one agent is busy and two parallel Pipeline branches need the same label,
+Jenkins can request two more single-executor VMs in one review. Cloning and startup still take
+time. A brief spike can leave surplus agents, so set a positive idle timeout to retire them.
+
+For Git config sync, set `noDelayProvisioning: true` on the cloud. For Jenkins Configuration
+as Code (JCasC), use `noDelayProvisioning: "true"` to match its string schema.
+
 ### Idle termination
 
 An idle agent is destroyed once it has been idle longer than `Idle Termination (minutes)`. Set it to
@@ -613,6 +630,7 @@ cloudDefaults:
   credentialsId: "proxmox-api-token"   # Proxmox API Token credential ID
   ignoreSslErrors: true
   instanceCap: 20                       # cloud-wide cap across all templates
+  noDelayProvisioning: false
   operationTimeoutSec: 300
   startVmId: 500                        # clone IDs start here
   destroyUnreferencedDisks: true
@@ -711,8 +729,8 @@ agentConfigurations:
 ```
 
 Recognised cloud keys: `name`, `apiUrl`, `credentialsId`, `ignoreSslErrors`, `instanceCap`,
-`operationTimeoutSec`, `startVmId`, `destroyUnreferencedDisks`, `cleanupOrphanedAgents`,
-`orphanCleanupPeriodSeconds`, `orphanCleanupGracePeriodSeconds`.
+`noDelayProvisioning`, `operationTimeoutSec`, `startVmId`, `destroyUnreferencedDisks`,
+`cleanupOrphanedAgents`, `orphanCleanupPeriodSeconds`, `orphanCleanupGracePeriodSeconds`.
 
 Recognised agent keys: `node`, `targetNodes`, `templateLocation`, `name`, `templateVmId`,
 `templateSelectionMode`, `templateNameRegex`, `templateTag`, `templateTags`, `templateTagMatchMode`, `cloneTags`, `labelString`, `numExecutors`,

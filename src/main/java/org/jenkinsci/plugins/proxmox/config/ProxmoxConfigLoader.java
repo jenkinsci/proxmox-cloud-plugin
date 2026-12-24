@@ -180,6 +180,9 @@ public class ProxmoxConfigLoader {
         if (configMap.containsKey("instanceCap")) {
             cloud.setInstanceCap(getInt(configMap, "instanceCap", 0));
         }
+        if (configMap.containsKey("noDelayProvisioning")) {
+            cloud.setNoDelayProvisioning(String.valueOf(configMap.get("noDelayProvisioning")));
+        }
         if (configMap.containsKey("operationTimeoutSec")) {
             cloud.setOperationTimeout(getInt(configMap, "operationTimeoutSec", 300));
         }

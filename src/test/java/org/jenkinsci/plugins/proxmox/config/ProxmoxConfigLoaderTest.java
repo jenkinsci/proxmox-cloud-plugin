@@ -254,6 +254,7 @@ class ProxmoxConfigLoaderTest {
         assertNull(cloud.getCredentialsId());
         assertFalse(cloud.isIgnoreSslErrors());
         assertEquals(0, cloud.getInstanceCap());
+        assertFalse(cloud.isNoDelayProvisioning());
         assertEquals(300, cloud.getOperationTimeout());
         assertEquals(0, cloud.getStartVmId());
         assertTrue(cloud.isDestroyUnreferencedDisks());
@@ -669,44 +670,54 @@ class ProxmoxConfigLoaderTest {
     }
 
     @Test
-    void diskCleanupInheritsCloudDefaultsAndResetsOnResync() {
+    void cloudOptionsInheritDefaultsAndResetOnResync() {
         Map<String, Object> initial = new Yaml().load("""
-                cloudDefaults: {destroyUnreferencedDisks: false}
+                cloudDefaults: {noDelayProvisioning: true, destroyUnreferencedDisks: false}
                 cloudConfigurations:
                   primary: {name: primary}
-                  secondary: {name: secondary, destroyUnreferencedDisks: true}
+                  secondary: {name: secondary, noDelayProvisioning: false, destroyUnreferencedDisks: true}
                 """);
         var result = loader.processYamlAndPersistConfig(initial, j.jenkins);
         assertTrue(result.isSuccess(), result.getSummary());
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("primary")).isNoDelayProvisioning());
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("secondary")).isNoDelayProvisioning());
         assertFalse(((ProxmoxCloud) j.jenkins.getCloud("primary")).isDestroyUnreferencedDisks());
         assertTrue(((ProxmoxCloud) j.jenkins.getCloud("secondary")).isDestroyUnreferencedDisks());
 
         Map<String, Object> updated = new Yaml().load("""
                 cloudConfigurations:
                   primary: {name: primary}
-                  secondary: {name: secondary, destroyUnreferencedDisks: 'False'}
+                  secondary: {name: secondary, noDelayProvisioning: 'True', destroyUnreferencedDisks: 'False'}
                 """);
         result = loader.processYamlAndPersistConfig(updated, j.jenkins);
         assertTrue(result.isSuccess(), result.getSummary());
+        assertFalse(((ProxmoxCloud) j.jenkins.getCloud("primary")).isNoDelayProvisioning());
+        assertTrue(((ProxmoxCloud) j.jenkins.getCloud("secondary")).isNoDelayProvisioning());
         assertTrue(((ProxmoxCloud) j.jenkins.getCloud("primary")).isDestroyUnreferencedDisks());
         assertFalse(((ProxmoxCloud) j.jenkins.getCloud("secondary")).isDestroyUnreferencedDisks());
     }
 
     @Test
-    void invalidDiskCleanupSettingLeavesExistingCloudsUntouched() {
+    void invalidCloudOptionsLeaveExistingCloudsUntouched() {
         ProxmoxCloud existing = new ProxmoxCloud("primary");
         j.jenkins.clouds.add(existing);
+        assertRejectedCloudOptions(existing, "noDelayProvisioning");
+        assertRejectedCloudOptions(existing, "destroyUnreferencedDisks");
+    }
+
+    private void assertRejectedCloudOptions(ProxmoxCloud existing, String field) {
         for (String value : List.of("flase", "null", "''", "0", "[false]", "{enabled: false}")) {
             Map<String, Object> yaml = new Yaml().load("""
                     cloudConfigurations:
-                      primary: {name: primary, destroyUnreferencedDisks: false}
-                      secondary: {name: secondary, destroyUnreferencedDisks: %s}
-                    """.formatted(value));
+                      primary: {name: primary, noDelayProvisioning: true, destroyUnreferencedDisks: false}
+                      secondary: {name: secondary, %s: %s}
+                    """.formatted(field, value));
             var result = loader.processYamlAndPersistConfig(yaml, j.jenkins);
             assertFalse(result.isSuccess(), value);
-            assertTrue(result.errors().get(0).contains("destroyUnreferencedDisks must be true or false"), value);
+            assertTrue(result.errors().get(0).contains(field + " must be true or false"), value);
             assertEquals(0, result.cloudsConfigured());
             assertSame(existing, j.jenkins.getCloud("primary"));
+            assertFalse(existing.isNoDelayProvisioning());
             assertTrue(existing.isDestroyUnreferencedDisks());
             assertNull(j.jenkins.getCloud("secondary"));
         }
