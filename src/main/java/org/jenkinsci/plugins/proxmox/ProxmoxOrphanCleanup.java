@@ -277,22 +277,27 @@ public class ProxmoxOrphanCleanup extends AsyncPeriodicWork {
                         + " not running per listing but computer is online");
                 continue;
             }
-            if (da.vmExists()) {
-                LOGGER.fine("Destroying VM " + agent.getVmId() + " on " + agent.getProxmoxNode()
-                        + " backing dead agent " + agent.getNodeName() + " (" + da.reason() + ")");
-                destroyVm(client, cloud, agent.getProxmoxNode(), agent.getVmId());
+            if (!agent.tryBeginTermination()) {
+                continue;
             }
-            String detail = switch (da.reason()) {
-                case VM_GONE -> "backing VM no longer exists";
-                case VM_STOPPED -> "backing VM was not running, destroyed it";
-                case CHANNEL_OFFLINE -> "agent channel offline beyond grace, destroyed its still-running VM";
-            };
-            LOGGER.info("Removing Proxmox agent " + agent.getNodeName() + " (VM " + agent.getVmId()
-                    + " on " + agent.getProxmoxNode() + "): " + detail);
             try {
+                if (da.vmExists()) {
+                    LOGGER.fine("Destroying VM " + agent.getVmId() + " on " + agent.getProxmoxNode()
+                            + " backing dead agent " + agent.getNodeName() + " (" + da.reason() + ")");
+                    destroyVm(client, cloud, agent.getProxmoxNode(), agent.getVmId());
+                }
+                String detail = switch (da.reason()) {
+                    case VM_GONE -> "backing VM no longer exists";
+                    case VM_STOPPED -> "backing VM was not running, destroyed it";
+                    case CHANNEL_OFFLINE -> "agent channel offline beyond grace, destroyed its still-running VM";
+                };
+                LOGGER.info("Removing Proxmox agent " + agent.getNodeName() + " (VM " + agent.getVmId()
+                        + " on " + agent.getProxmoxNode() + "): " + detail);
                 jenkins.removeNode(agent);
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Failed to remove dead agent " + agent.getNodeName(), e);
+            } finally {
+                agent.endTermination();
             }
         }
     }

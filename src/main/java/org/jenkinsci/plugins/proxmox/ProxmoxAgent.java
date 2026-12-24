@@ -22,10 +22,15 @@ import org.jenkinsci.plugins.proxmox.api.ProxmoxException;
 import org.jenkinsci.plugins.proxmox.api.ProxmoxResourceNotFoundException;
 
 import java.io.IOException;
+import java.io.Serial;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public class ProxmoxAgent extends AbstractCloudSlave implements TrackedItem {
+
+    // Preserve the computed value from before the termination override.
+    @Serial
+    private static final long serialVersionUID = 1640029149401827140L;
 
     private static final Logger LOGGER = Logger.getLogger(ProxmoxAgent.class.getName());
 
@@ -49,6 +54,7 @@ public class ProxmoxAgent extends AbstractCloudSlave implements TrackedItem {
     // Plain int (not AtomicInteger): the node is now persisted, and Jenkins' XStream2 refuses to
     // marshal AtomicInteger. Thread safety comes from the synchronized accessors below.
     private int totalUses;
+    private transient boolean terminating;
 
     public ProxmoxAgent(String name, String remoteFs, int numExecutors, Node.Mode mode,
                          String labelString, ProxmoxLauncher launcher,
@@ -84,6 +90,41 @@ public class ProxmoxAgent extends AbstractCloudSlave implements TrackedItem {
     @Override
     public ProvisioningActivity.Id getId() {
         return provisioningId;
+    }
+
+    /**
+     * Build completion, retention, manual deletion and dead-node cleanup can race. Retention runs
+     * under the Jenkins queue lock, which the winner needs for node removal, so never wait for
+     * another teardown. Reject stale references even if a new agent has reused the name and VM ID.
+     */
+    synchronized boolean tryBeginTermination() {
+        if (terminating || Jenkins.get().getNode(getNodeName()) != this) {
+            return false;
+        }
+        terminating = true;
+        return true;
+    }
+
+    synchronized void endTermination() {
+        terminating = false;
+    }
+
+    @Override
+    public void terminate() throws IOException, InterruptedException {
+        // Guard the whole operation. AbstractCloudSlave removes the node in a finally block
+        // even if a duplicate call were to return immediately from _terminate.
+        if (!tryBeginTermination()) {
+            return;
+        }
+        try {
+            super.terminate();
+        } finally {
+            endTermination();
+            // Only the caller that recycled the exhausted agent should request a warm replacement.
+            if (!ProxmoxRetentionStrategy.acceptsMoreTasks(maxTotalUses, getTotalUses())) {
+                ProxmoxMinimumInstances.scheduleCheck();
+            }
+        }
     }
 
     @Override
